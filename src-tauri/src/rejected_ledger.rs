@@ -1,5 +1,5 @@
-//! WS-A A3 (TKT-17fc22e5 / TKT-8fc0b2a4; 0.4.x port TKT-fb5730c9 of 6921108
-//! + 8b3a4fe): durable ledger of permanently rejected pushes, keyed by path
+//! WS-A A3 (TKT-17fc22e5 / TKT-8fc0b2a4; 0.4.x port TKT-fb5730c9 of 6921108 and
+//! 8b3a4fe): durable ledger of permanently rejected pushes, keyed by path
 //! and bound to the EXACT bytes that were refused. Suppression is TEMPORAL,
 //! the cap never evicts, a daemon upgrade retries everything once.
 //!
