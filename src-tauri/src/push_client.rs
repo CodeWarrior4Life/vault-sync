@@ -2943,7 +2943,7 @@ mod tests {
             other => panic!("expected ServerRejected, got {other:?}"),
         }
         assert_eq!(
-            journal.len(),
+            journal.lock().await.len(),
             0,
             "400 outcome must be acked (journal drained)"
         );
