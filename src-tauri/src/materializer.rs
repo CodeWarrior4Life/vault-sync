@@ -2721,9 +2721,15 @@ fn atomic_persist(tmp: NamedTempFile, target: &Path) -> Result<(), MaterializerE
 #[cfg(test)]
 thread_local! {
     /// Test hook (TKT-004c48ff): when set, `soft_delete`'s existence check also
-    /// answers true for a path that exists only in ANOTHER letter case, as a
-    /// case-insensitive filesystem (APFS, NTFS) does. CI is Linux, so this is
-    /// how the guard's refusal path is exercised.
+    /// answers true for a path that exists only in ANOTHER letter case. This
+    /// models APFS (and NTFS) default behaviour: a lookup is case-FOLDED, so
+    /// `exists()` is true for any case variant, and the entry it resolves to
+    /// keeps its on-disk name (the hook walks the listing and follows the
+    /// on-disk name, as the filesystem would). CI is Linux, so this is how the
+    /// guard's refusal path is exercised. GRADE: the case-insensitive
+    /// behaviour of the guard is proven by SIMULATION only; real APFS is
+    /// covered by the merge window's archive and rehearsed restore, and by a
+    /// read-only log check on Trinity after install.
     static SIM_CASE_INSENSITIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
