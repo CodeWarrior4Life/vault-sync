@@ -24,6 +24,7 @@ pub mod rasp_fence;
 pub mod read_receipt;
 pub mod reconciliation;
 pub mod redflag;
+pub mod rejected_ledger;
 pub mod retry_ledger;
 pub mod scope;
 pub mod sse;
@@ -892,6 +893,11 @@ fn spawn_sse_consumer(
         // uses (`commands::resolve_workspace_root`), guaranteeing both call
         // sites open the identical push_journal.jsonl file.
         let workspace_root_for_journal = commands::resolve_workspace_root();
+        // WS-A A3 (TKT-fb5730c9, port of 6921108): ONE rejected ledger for the
+        // process, loaded from beside reconcile-retry-ledger.json and shared
+        // by every sync root's push client (writer) and reconciliation
+        // backstop (reader): one file, one in-memory map.
+        let rejected_ledger = reconciliation::load_rejected_ledger();
         // B2b: iterate sync_roots directly so we have the full SyncRoot struct
         // (including subscriber_id). effective_subscriber_id resolves the
         // per-root subscriber (root's own if set, else top-level fallback).
@@ -920,6 +926,7 @@ fn spawn_sse_consumer(
                     base_seq.clone(),
                     read_receipt.clone(),
                     sync_health.clone(),
+                    rejected_ledger.clone(),
                 )
             })
             .collect();
@@ -1039,6 +1046,7 @@ fn spawn_push_pipeline(
     base_seq: std::sync::Arc<base_seq_store::BaseSeqStore>,
     read_receipt: std::sync::Arc<read_receipt::ReadReceiptStore>,
     sync_health: std::sync::Arc<sync_health::SyncHealth>,
+    rejected_ledger: std::sync::Arc<crate::rejected_ledger::RejectedLedger>,
 ) -> Option<file_watcher::WatchHandle> {
     use std::sync::Arc;
 
@@ -1212,7 +1220,10 @@ fn spawn_push_pipeline(
     // D2 (v0.4.28): ack-materialize-back rides the same materializer clone
     // the reconcile backstop uses (echo-guarded + shadow-backed).
     .with_materializer(materializer.clone())
-    .with_enqueued_hashes(enqueued_hashes.clone());
+    .with_enqueued_hashes(enqueued_hashes.clone())
+    // WS-A A3 (TKT-fb5730c9): record permanent 400/422 rejections; clear on
+    // Sent/Merged. The same Arc goes to this root's reconciliation backstop.
+    .with_rejected_ledger(rejected_ledger.clone());
 
     // Never-fired shutdown channel — the push loop runs for the daemon's
     // lifetime. We hold the sender in the spawned task so it isn't dropped
@@ -1315,6 +1326,7 @@ fn spawn_push_pipeline(
                 tray_state.clone(),
                 materializer.clone(),
                 shadow.clone(),
+                rejected_ledger.clone(),
             );
         }
         Err(e) => {

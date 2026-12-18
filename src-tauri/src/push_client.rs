@@ -224,6 +224,12 @@ pub struct PushClient {
     /// is suppressed by the watcher's layer-2 dedup instead of emitting an
     /// idempotent echo push.
     enqueued_hashes: Option<Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>>,
+    /// WS-A A3 (TKT-fb5730c9, port of 6921108): the durable rejected ledger.
+    /// A `ServerRejected` outcome records the path + the sha of the bytes it
+    /// tried to send; `Sent` / `Merged` clears the path. Reconciliation
+    /// consults it before re-queueing. `None` = no recording (unit tests /
+    /// degraded wiring).
+    rejected_ledger: Option<Arc<crate::rejected_ledger::RejectedLedger>>,
 }
 
 impl PushClient {
@@ -248,7 +254,18 @@ impl PushClient {
             gate_cooldown_until: Arc::new(std::sync::Mutex::new(None)),
             materializer: None,
             enqueued_hashes: None,
+            rejected_ledger: None,
         }
+    }
+
+    /// WS-A A3: attach the shared rejected ledger (production: the one
+    /// instance `lib::run` also hands to every reconciliation backstop).
+    pub fn with_rejected_ledger(
+        mut self,
+        ledger: Arc<crate::rejected_ledger::RejectedLedger>,
+    ) -> Self {
+        self.rejected_ledger = Some(ledger);
+        self
     }
 
     /// S5 (v0.4.28): arm the min-version gate cooldown for `duration` from
@@ -498,6 +515,17 @@ impl PushClient {
             if should_ack {
                 to_ack.push(cur);
             }
+            // WS-A A3: the server took bytes for this path - it is no longer
+            // a rejected path (whatever it was rejected for, the content that
+            // reached the server now differs).
+            if let Some(l) = &self.rejected_ledger {
+                if matches!(
+                    outcome,
+                    PushOutcome::Sent { .. } | PushOutcome::Merged { .. }
+                ) {
+                    l.clear(&evt.path);
+                }
+            }
             // v0.3 tray telemetry — increment on Sent (success) or Failed
             // (NetworkExhausted only; auth/conflict outcomes are explicit
             // skip-class, not "failure" for the dashboard's purposes).
@@ -529,6 +557,9 @@ impl PushClient {
         if let Some(tray) = &self.tray_state {
             if let Ok(mut w) = tray.write() {
                 w.set_uploads_pending(pending_after);
+                if let Some(l) = &self.rejected_ledger {
+                    w.set_rejected_paths(l.len());
+                }
             }
         }
         // opfix-vaultsync-dormancy (R1+R3): stamp progress whenever the
@@ -931,6 +962,19 @@ impl PushClient {
                         reason = %detail,
                         "push rejected permanently (HTTP {status}) - skip + ack, no retry"
                     );
+                    // WS-A A3 (TKT-fb5730c9, port of 6921108): bind the
+                    // rejection to the exact bytes so the reconciliation
+                    // backstop stops re-queueing them. ORDER: server response
+                    // -> ledger row written DURABLY (this call persists before
+                    // returning) -> the caller (drain_once) acks the journal
+                    // cursor. A failed write is an ERROR and the entry is still
+                    // acked: I47 requires the ack, and the path simply
+                    // re-queues next pass (the pre-existing behaviour).
+                    if let Some(l) = &self.rejected_ledger {
+                        if let Err(e) = l.record(&evt.path, &drained_sha, status, &detail) {
+                            tracing::error!(path = %evt.path, status, error = %e, "rejected_ledger: durable write FAILED - acking anyway (I47); the path is re-queued next pass");
+                        }
+                    }
                     return PushOutcome::Skipped(SkipReason::ServerRejected { status, detail });
                 }
                 Err(e) => {
@@ -2593,6 +2637,7 @@ mod tests {
             gate_cooldown_until: Arc::new(std::sync::Mutex::new(None)),
             materializer: None,
             enqueued_hashes: None,
+            rejected_ledger: None,
         };
         let raw = b"---\nupdated: 2026-05-27\ntitle: x\n---\nbody\n";
         let normalized = client.normalize_for_diff(raw);
@@ -2623,6 +2668,7 @@ mod tests {
             gate_cooldown_until: Arc::new(std::sync::Mutex::new(None)),
             materializer: None,
             enqueued_hashes: None,
+            rejected_ledger: None,
         };
         let raw = b"plain markdown body, no frontmatter\n";
         let out = client.normalize_for_diff(raw);
@@ -2649,6 +2695,7 @@ mod tests {
             gate_cooldown_until: Arc::new(std::sync::Mutex::new(None)),
             materializer: None,
             enqueued_hashes: None,
+            rejected_ledger: None,
         };
         let raw = b"# heading\n---\nupdated: x\n---\nbody\n";
         let out = client.normalize_for_diff(raw);
@@ -2674,6 +2721,7 @@ mod tests {
             gate_cooldown_until: Arc::new(std::sync::Mutex::new(None)),
             materializer: None,
             enqueued_hashes: None,
+            rejected_ledger: None,
         };
         let yesterday = b"---\nupdated: 2026-05-26\ntitle: x\n---\nbody\n";
         let today = b"---\nupdated: 2026-05-27\ntitle: x\n---\nbody\n";
@@ -2948,6 +2996,211 @@ mod tests {
             "400 outcome must be acked (journal drained)"
         );
         m.assert_async().await;
+    }
+
+    // ---- WS-A A3 (TKT-fb5730c9, port of 6921108 + 8b3a4fe): rejected ledger ----
+
+    /// A 400 records (path, sha of the sent bytes, status, reason); a second
+    /// rejection of the same bytes bumps the count.
+    #[tokio::test]
+    async fn server_rejected_records_rejected_ledger_entry() {
+        let mut srv = Server::new_async().await;
+        let _m = srv
+            .mock("POST", "/api/sync/push")
+            .expect(2)
+            .with_status(400)
+            .with_body(r#"{"detail":"invalid path"}"#)
+            .create_async()
+            .await;
+        let body = b"{}";
+        let (_d, journal) = make_journal_with(vec![evt("notes/Untitled 1.canvas", body)]);
+        let ledger = Arc::new(crate::rejected_ledger::RejectedLedger::in_memory());
+        let client = make_client(&srv.url(), journal.clone())
+            .await
+            .with_rejected_ledger(Arc::clone(&ledger));
+        client.drain_once().await;
+        let e = ledger.get("notes/Untitled 1.canvas").expect("ledgered");
+        assert_eq!(e.content_sha256, sha256_hex(body));
+        assert_eq!(e.status, 400);
+        assert_eq!(e.reason, "invalid path");
+        assert_eq!(e.count, 1);
+        journal
+            .lock()
+            .await
+            .append(evt("notes/Untitled 1.canvas", body))
+            .unwrap();
+        client.drain_once().await;
+        assert_eq!(ledger.get("notes/Untitled 1.canvas").unwrap().count, 2);
+        assert_eq!(ledger.len(), 1);
+    }
+
+    /// An accepted push clears the path from the ledger.
+    #[tokio::test]
+    async fn sent_clears_rejected_ledger_entry() {
+        let body = b"fixed content\n";
+        let sha = sha256_hex(body);
+        let mut srv = Server::new_async().await;
+        let _m = srv
+            .mock("POST", "/api/sync/push")
+            .expect(1)
+            .with_status(200)
+            .with_body(accepted_body(&sha))
+            .create_async()
+            .await;
+        let (_d, journal) = make_journal_with(vec![evt("notes/a.md", body)]);
+        let ledger = Arc::new(crate::rejected_ledger::RejectedLedger::in_memory());
+        ledger
+            .record("notes/a.md", "old-rejected-sha", 400, "invalid path")
+            .unwrap();
+        ledger.record("notes/other.md", "x", 422, "nul").unwrap();
+        let client = make_client(&srv.url(), journal.clone())
+            .await
+            .with_rejected_ledger(Arc::clone(&ledger));
+        let out = client.drain_once().await;
+        assert!(
+            matches!(out[0].1, PushOutcome::Sent { .. }),
+            "{:?}",
+            out[0].1
+        );
+        assert!(
+            ledger.get("notes/a.md").is_none(),
+            "Sent must clear the path"
+        );
+        assert_eq!(ledger.len(), 1, "other paths untouched");
+    }
+
+    /// A ledger persistence failure logs ERROR and the rejection is STILL
+    /// acked (I47) - the path simply re-queues next pass.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ledger_persist_failure_still_acks_the_rejection() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut srv = Server::new_async().await;
+        let _m = srv
+            .mock("POST", "/api/sync/push")
+            .expect(1)
+            .with_status(400)
+            .with_body(r#"{"detail":"invalid path"}"#)
+            .create_async()
+            .await;
+        let ldir = TempDir::new().unwrap();
+        let ledger = Arc::new(crate::rejected_ledger::RejectedLedger::load(
+            ldir.path().join(crate::rejected_ledger::FILE_NAME),
+        ));
+        let (_d, journal) = make_journal_with(vec![evt("notes/a.md", b"{}")]);
+        let client = make_client(&srv.url(), journal.clone())
+            .await
+            .with_rejected_ledger(Arc::clone(&ledger));
+        // The tmp + rename write cannot create its temp file in a read-only dir.
+        std::fs::set_permissions(ldir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let out = client.drain_once().await;
+        std::fs::set_permissions(ldir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(
+                out[0].1,
+                PushOutcome::Skipped(SkipReason::ServerRejected { status: 400, .. })
+            ),
+            "{:?}",
+            out[0].1
+        );
+        assert_eq!(
+            journal.lock().await.len(),
+            0,
+            "still acked (I47) despite the ledger write failure"
+        );
+        assert!(ledger.get("notes/a.md").is_some(), "row kept in memory");
+    }
+
+    /// Ordering is server response -> durable ledger row -> ack. A crash
+    /// between the ledger write and the ack (the event is processed, the
+    /// cursor never acked) leaves the row on disk: after a "restart" (fresh
+    /// ledger loaded from the same file) the next reconciliation pass does NOT
+    /// queue the path, and the journaled event replays exactly once.
+    #[tokio::test]
+    async fn crash_between_ledger_write_and_ack_leaves_entry_present() {
+        let mut srv = Server::new_async().await;
+        let push = srv
+            .mock("POST", "/api/sync/push")
+            .expect(2)
+            .with_status(400)
+            .with_body(r#"{"detail":"invalid path"}"#)
+            .create_async()
+            .await;
+        let rel = "notes/Untitled 1.canvas";
+        let body = b"{}";
+        let vault = TempDir::new().unwrap();
+        std::fs::create_dir_all(vault.path().join("notes")).unwrap();
+        std::fs::write(vault.path().join(rel), body).unwrap();
+        let ldir = TempDir::new().unwrap();
+        let ledger_path = ldir.path().join(crate::rejected_ledger::FILE_NAME);
+        let ledger = Arc::new(crate::rejected_ledger::RejectedLedger::load(&ledger_path));
+        let event = evt(rel, body);
+        let (_d, journal) = make_journal_with(vec![event.clone()]);
+        let client = make_client_with_root(&srv.url(), journal.clone(), vault.path().to_path_buf())
+            .await
+            .with_rejected_ledger(Arc::clone(&ledger));
+
+        // Process the event WITHOUT the drain fold => ledger written, no ack.
+        let out = client.process_event(&event).await;
+        assert!(matches!(
+            out,
+            PushOutcome::Skipped(SkipReason::ServerRejected { .. })
+        ));
+        assert_eq!(
+            journal.lock().await.len(),
+            1,
+            "crash before ack: the event is still journaled"
+        );
+        drop(client);
+        drop(ledger);
+
+        // "Restart": the row is on disk.
+        let ledger2 = Arc::new(crate::rejected_ledger::RejectedLedger::load(&ledger_path));
+        let e = ledger2.get(rel).expect("entry survives the crash");
+        assert_eq!(e.content_sha256, sha256_hex(body));
+        assert_eq!(e.status, 400);
+
+        // Next reconciliation pass does NOT queue the path.
+        let _recon = srv
+            .mock("POST", "/api/sync/reconcile-batch")
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"deltas":[{{"path":"{rel}","state":"missing-on-server"}}]}}"#
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+        let api = Arc::new(ApiClient::new(&srv.url(), "vsk_test").unwrap());
+        let vr = crate::verify_repair::VerifyRepair::new(
+            vault.path().to_path_buf(),
+            Arc::clone(&api),
+            journal.clone(),
+            "dev-test".into(),
+            crate::verify_repair::VerifyRepairConfig::default(),
+        )
+        .with_rejected_ledger(Arc::clone(&ledger2));
+        let report = vr.run().await.unwrap();
+        assert_eq!(
+            report.modify_count, 0,
+            "ledgered bytes are not re-queued after the restart"
+        );
+        assert_eq!(report.rejected_skipped_count, 1);
+        assert_eq!(
+            journal.lock().await.len(),
+            1,
+            "only the pre-crash journaled event remains"
+        );
+
+        // The surviving journaled event replays exactly once and is acked.
+        let client2 =
+            make_client_with_root(&srv.url(), journal.clone(), vault.path().to_path_buf())
+                .await
+                .with_rejected_ledger(Arc::clone(&ledger2));
+        let out = client2.drain_once().await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(journal.lock().await.len(), 0);
+        assert_eq!(ledger2.get(rel).unwrap().count, 2);
+        push.assert_async().await; // 1 pre-crash + 1 replay; no storm
     }
 
     /// I29 (S513, TKT-2dc9a17e): a file_watcher push enqueues base_hash=None and
@@ -3499,6 +3752,7 @@ mod tests {
             gate_cooldown_until: Arc::new(std::sync::Mutex::new(None)),
             materializer: None,
             enqueued_hashes: None,
+            rejected_ledger: None,
         };
         // Root-relative path "01_Inbox/note.md" — not prefixed with the
         // sync root string. The filter should pass (not substrate, allowed ext).
