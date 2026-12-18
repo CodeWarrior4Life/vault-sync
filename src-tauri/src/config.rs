@@ -896,9 +896,16 @@ mod managed_mode_tests {
             l.record("notes/Untitled 1.canvas", "sha-x", 400, "invalid path")
                 .unwrap();
         }
-        assert!(path.is_file(), "the construction site persisted to a real file");
+        assert!(
+            path.is_file(),
+            "the construction site persisted to a real file"
+        );
         let reloaded = crate::reconciliation::load_rejected_ledger();
-        assert_eq!(reloaded.len(), 1, "row survives a reload from the same site");
+        assert_eq!(
+            reloaded.len(),
+            1,
+            "row survives a reload from the same site"
+        );
         assert!(reloaded.should_suppress("notes/Untitled 1.canvas", "sha-x"));
     }
 

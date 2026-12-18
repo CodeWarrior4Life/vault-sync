@@ -1689,9 +1689,7 @@ mod tests {
             let t = Arc::clone(&clock_t);
             Arc::new(move || t.load(Ordering::SeqCst))
         };
-        let ledger = Arc::new(crate::rejected_ledger::RejectedLedger::in_memory_with_clock(
-            clock,
-        ));
+        let ledger = Arc::new(crate::rejected_ledger::RejectedLedger::in_memory_with_clock(clock));
         let vr = vr
             .with_shadow(Arc::clone(&shadow))
             .with_rejected_ledger(Arc::clone(&ledger));
