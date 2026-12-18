@@ -863,6 +863,14 @@ impl Materializer {
     /// be relative to `vaults_root` (i.e. the vault folder is its first
     /// segment), so live mode joins straight onto `vaults_root` and
     /// shadow mode onto the per-subscriber shadow tree.
+    /// The directory `target_for` joins relative paths onto, per mode.
+    fn root_for_mode(&self) -> PathBuf {
+        match self.mode {
+            MaterializerMode::Live => self.vaults_root.clone(),
+            MaterializerMode::Shadow | MaterializerMode::Disabled => self.shadow_root(),
+        }
+    }
+
     fn target_for(&self, rel: &str) -> PathBuf {
         match self.mode {
             MaterializerMode::Live => self.vaults_root.join(rel),
@@ -2110,8 +2118,24 @@ impl Materializer {
             return Ok(());
         }
         let target = self.target_for(path);
-        if !target.exists() {
+        if !(target.exists() || sim_case_insensitive_exists(&self.root_for_mode(), path)) {
             info!("soft_delete: nothing to delete at {}", path);
+            return Ok(());
+        }
+        // TKT-004c48ff (case-aware delete guard, TKT-fb5730c9 case merge): on a
+        // case-INSENSITIVE filesystem (APFS, NTFS) `exists()` is true for a
+        // DIFFERENT file whose name differs only by letter case, e.g. a server
+        // DELETE for `Research/x.md` resolves to the live `research/x.md`.
+        // Apply a delete ONLY when every component of the on-disk path matches
+        // the requested path's case exactly (read each parent directory and
+        // compare entry names byte for byte). On a case-sensitive filesystem
+        // `exists()` already implies an exact match, so this costs one
+        // directory read per component and changes nothing.
+        if !on_disk_case_matches(&self.root_for_mode(), path) {
+            warn!(
+                path = %path,
+                "soft_delete: on-disk name differs from the requested path only by case; refusing the delete (TKT-004c48ff)"
+            );
             return Ok(());
         }
         // TKT-6222df34 (ruling 1A): a server DELETE wins, but an unpushed
@@ -2693,6 +2717,75 @@ fn atomic_persist(tmp: NamedTempFile, target: &Path) -> Result<(), MaterializerE
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook (TKT-004c48ff): when set, `soft_delete`'s existence check also
+    /// answers true for a path that exists only in ANOTHER letter case. This
+    /// models APFS (and NTFS) default behaviour: a lookup is case-FOLDED, so
+    /// `exists()` is true for any case variant, and the entry it resolves to
+    /// keeps its on-disk name (the hook walks the listing and follows the
+    /// on-disk name, as the filesystem would). CI is Linux, so this is how the
+    /// guard's refusal path is exercised. GRADE: the case-insensitive
+    /// behaviour of the guard is proven by SIMULATION only; real APFS is
+    /// covered by the merge window's archive and rehearsed restore, and by a
+    /// read-only log check on Trinity after install.
+    static SIM_CASE_INSENSITIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn sim_case_insensitive_exists(base: &Path, rel: &str) -> bool {
+    if !SIM_CASE_INSENSITIVE.with(|c| c.get()) {
+        return false;
+    }
+    let mut cur = base.to_path_buf();
+    for comp in Path::new(rel).components() {
+        let name = match comp {
+            std::path::Component::Normal(n) => n.to_string_lossy().to_lowercase(),
+            _ => continue,
+        };
+        let hit = match fs::read_dir(&cur) {
+            Ok(rd) => rd
+                .filter_map(|e| e.ok())
+                .find(|e| e.file_name().to_string_lossy().to_lowercase() == name),
+            Err(_) => return false,
+        };
+        match hit {
+            Some(e) => cur.push(e.file_name()),
+            None => return false,
+        }
+    }
+    true
+}
+
+#[cfg(not(test))]
+#[inline]
+fn sim_case_insensitive_exists(_base: &Path, _rel: &str) -> bool {
+    false
+}
+
+/// TKT-004c48ff: true when every component of `rel` exists under `base` with
+/// EXACTLY that name (byte-equal), read from the directory listing rather
+/// than through a lookup that a case-insensitive filesystem would fold.
+/// A missing or unreadable directory answers false, so the caller refuses.
+pub(crate) fn on_disk_case_matches(base: &Path, rel: &str) -> bool {
+    let mut cur = base.to_path_buf();
+    for comp in Path::new(rel).components() {
+        let name = match comp {
+            std::path::Component::Normal(n) => n,
+            _ => continue,
+        };
+        let found = match fs::read_dir(&cur) {
+            Ok(rd) => rd.filter_map(|e| e.ok()).any(|e| e.file_name() == name),
+            Err(_) => return false,
+        };
+        if !found {
+            return false;
+        }
+        cur.push(name);
+    }
+    true
+}
 
 #[cfg(test)]
 mod tests {
@@ -3423,6 +3516,88 @@ mod tests {
         assert!(
             !guard2.is_delete_echo("01_Inbox/shadow-del.md"),
             "shadow-mode soft_delete must NOT record a delete echo"
+        );
+    }
+
+    /// TKT-004c48ff: the exact-case check reads directory entries, so a
+    /// path that differs only by case is NOT a match, on any filesystem.
+    #[test]
+    fn on_disk_case_matches_is_exact_per_component() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path();
+        std::fs::create_dir_all(base.join("V/research")).unwrap();
+        std::fs::write(base.join("V/research/x.md"), b"x").unwrap();
+        assert!(on_disk_case_matches(base, "V/research/x.md"));
+        assert!(
+            !on_disk_case_matches(base, "V/Research/x.md"),
+            "folder case differs"
+        );
+        assert!(
+            !on_disk_case_matches(base, "V/research/X.md"),
+            "file case differs"
+        );
+        assert!(
+            !on_disk_case_matches(base, "v/research/x.md"),
+            "top folder case differs"
+        );
+        assert!(!on_disk_case_matches(base, "V/research/missing.md"));
+        assert!(!on_disk_case_matches(base, "V/nofolder/x.md"));
+    }
+
+    /// TKT-004c48ff: on a (simulated) case-insensitive filesystem, a server
+    /// DELETE for `Research/x.md` must NOT touch the live `research/x.md`:
+    /// no rename, no stash, no echo. This is the case-merge hazard (AR-101).
+    #[test]
+    fn soft_delete_refuses_case_only_match_on_case_insensitive_fs() {
+        use crate::echo_guard::EchoGuard;
+        use std::sync::Arc;
+        let (v, _w, m) = mk(MaterializerMode::Live, default_cfg());
+        let guard = Arc::new(EchoGuard::new());
+        let m = m.with_echo_guard(guard.clone());
+        let dir = v.path().join(VAULT).join("01_Inbox").join("research");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x.md"), b"live").unwrap();
+        SIM_CASE_INSENSITIVE.with(|c| c.set(true));
+        let rel = format!("{VAULT}/01_Inbox/Research/x.md");
+        let res = m.soft_delete(&rel);
+        let file_case = format!("{VAULT}/01_Inbox/research/X.md");
+        let res2 = m.soft_delete(&file_case);
+        SIM_CASE_INSENSITIVE.with(|c| c.set(false));
+        res.unwrap();
+        res2.unwrap();
+        assert_eq!(std::fs::read(dir.join("x.md")).unwrap(), b"live");
+        assert!(!guard.is_delete_echo(&rel));
+        assert!(!guard.is_delete_echo(&file_case));
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["x.md".to_string()], "no rename, no stash");
+    }
+
+    /// TKT-004c48ff: an exact-case delete still renames to the tombstone name
+    /// and records its echo (the guard does not block a correct delete).
+    #[test]
+    fn soft_delete_exact_case_still_deletes() {
+        use crate::echo_guard::EchoGuard;
+        use std::sync::Arc;
+        let (v, _w, m) = mk(MaterializerMode::Live, default_cfg());
+        let guard = Arc::new(EchoGuard::new());
+        let m = m.with_echo_guard(guard.clone());
+        let dir = v.path().join(VAULT).join("01_Inbox").join("research");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x.md"), b"live").unwrap();
+        let rel = format!("{VAULT}/01_Inbox/research/x.md");
+        m.soft_delete(&rel).unwrap();
+        assert!(!dir.join("x.md").exists());
+        assert!(guard.is_delete_echo(&rel));
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|n| n.starts_with("x.md.deleted-")),
+            "{names:?}"
         );
     }
 
