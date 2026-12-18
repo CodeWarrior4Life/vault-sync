@@ -3426,6 +3426,63 @@ mod tests {
         );
     }
 
+    /// TKT-fb5730c9 T8 (server case-merge spec): a server DELETE for a path
+    /// with NO local file is a pure no-op. Nothing is renamed, stashed or
+    /// created, no delete echo is recorded (so no later watcher event can be
+    /// suppressed or mistaken), and every other file in the folder is left
+    /// untouched. The client-side safeguard of the case merge relies on this:
+    /// the old-case files are moved out before the merge, so the replayed
+    /// tombstone must find nothing and do nothing.
+    #[test]
+    fn soft_delete_with_no_local_file_is_a_no_op() {
+        use crate::echo_guard::EchoGuard;
+        use std::sync::Arc;
+
+        let (v, _w, m) = mk(MaterializerMode::Live, default_cfg());
+        let guard = Arc::new(EchoGuard::new());
+        let m = m.with_echo_guard(guard.clone());
+        let dir = v.path().join(VAULT).join("01_Inbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep.md"), b"keep").unwrap();
+        let listing = |d: &std::path::Path| {
+            let mut n: Vec<String> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            n.sort();
+            n
+        };
+        let before = listing(&dir);
+
+        let rel = format!("{VAULT}/01_Inbox/gone.md");
+        m.soft_delete(&rel).unwrap();
+        assert!(
+            !guard.is_delete_echo(&rel),
+            "no file means no delete echo may be recorded"
+        );
+        assert_eq!(listing(&dir), before, "no rename, stash or new file");
+        assert_eq!(std::fs::read(dir.join("keep.md")).unwrap(), b"keep");
+
+        // A delete in another case spelling must not reach a different
+        // file on a case-SENSITIVE filesystem (Linux). On a case-insensitive
+        // one (APFS, NTFS) the two names are one file, which is exactly why
+        // the merge runbook moves the files out first; skip that half there.
+        let probe = dir.join("CaseProbe.tmp");
+        std::fs::write(&probe, b"p").unwrap();
+        let case_sensitive = !dir.join("caseprobe.tmp").exists();
+        std::fs::remove_file(&probe).unwrap();
+        if case_sensitive {
+            let sub = v.path().join(VAULT).join("01_Inbox").join("research");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("x.md"), b"live").unwrap();
+            let other_case = format!("{VAULT}/01_Inbox/Research/x.md");
+            m.soft_delete(&other_case).unwrap();
+            assert!(!guard.is_delete_echo(&other_case));
+            assert_eq!(std::fs::read(sub.join("x.md")).unwrap(), b"live");
+            assert_eq!(listing(&sub), vec!["x.md".to_string()]);
+        }
+    }
+
     #[test]
     fn delete_renames_to_deleted_ts() {
         let (_v, ws, m) = mk(MaterializerMode::Shadow, default_cfg());
