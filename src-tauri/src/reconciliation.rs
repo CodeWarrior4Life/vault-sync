@@ -132,6 +132,27 @@ pub fn retry_ledger_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("reconcile-retry-ledger.json"))
 }
 
+/// WS-A A3 (TKT-fb5730c9, port of 6921108): where the durable rejected ledger
+/// lives — the SAME directory as [`retry_ledger_path`] (beside the daemon
+/// config, NOT in the vault; relocated by `NEXUS_SYNC_CONFIG_DIR` together
+/// with it). Deleting this file is the operator clear.
+pub fn rejected_ledger_path() -> PathBuf {
+    crate::config::default_config_path()
+        .parent()
+        .map(|d| d.join(crate::rejected_ledger::FILE_NAME))
+        .unwrap_or_else(|| PathBuf::from(crate::rejected_ledger::FILE_NAME))
+}
+
+/// WS-A A3: load the ONE process-wide rejected ledger from
+/// [`rejected_ledger_path`]. Called once by `lib::run` and shared (Arc) by
+/// every sync root's push client and reconciliation backstop: one file, one
+/// in-memory map, so two roots never overwrite each other's rows.
+pub fn load_rejected_ledger() -> Arc<crate::rejected_ledger::RejectedLedger> {
+    Arc::new(crate::rejected_ledger::RejectedLedger::load(
+        rejected_ledger_path(),
+    ))
+}
+
 /// Run ONE reconciliation pass.
 ///
 /// Calls `VerifyRepair::run()` against the same vault/api/journal the
@@ -155,6 +176,7 @@ pub async fn run_reconciliation_pass(
     tray_state: SharedTrayState,
     materializer: crate::materializer::Materializer,
     shadow: Arc<crate::sync_shadow::ShadowStore>,
+    rejected_ledger: Arc<crate::rejected_ledger::RejectedLedger>,
 ) -> Result<VerifyRepairReport, VerifyRepairError> {
     if let Ok(mut w) = tray_state.write() {
         w.set_recon_in_progress(true);
@@ -177,7 +199,10 @@ pub async fn run_reconciliation_pass(
     )
     .with_materializer(materializer)
     .with_shadow(shadow)
-    .with_retry_ledger(Arc::clone(&retry_ledger));
+    .with_retry_ledger(Arc::clone(&retry_ledger))
+    // WS-A A3 (TKT-fb5730c9): the SHARED rejected ledger (long-lived, unlike
+    // the per-pass retry ledger) - the push clients write it, this reads it.
+    .with_rejected_ledger(Arc::clone(&rejected_ledger));
 
     tracing::info!("reconciliation: pass starting");
     let result = vr.run().await;
@@ -208,6 +233,8 @@ pub async fn run_reconciliation_pass(
                 pushes_queued = report.modify_count,
                 substrate_refused = report.substrate_refused_count,
                 retry_ledger_pending = retry_ledger.len(),
+                rejected_skipped = report.rejected_skipped_count,
+                rejected_paths = rejected_ledger.len(),
                 cycle = if cycle_red { "RED" } else { "green" },
                 soak_eligible = report.soak_eligible(),
                 elapsed_ms = report.elapsed_ms,
@@ -224,6 +251,9 @@ pub async fn run_reconciliation_pass(
             }
             if let Ok(mut w) = tray_state.write() {
                 w.note_recon_pass(report.add_count as u64, report.modify_count as u64);
+                // WS-A A3: surface the suppression and the ledger size.
+                w.inc_reconcile_skipped_rejected(report.rejected_skipped_count as u64);
+                w.set_rejected_paths(rejected_ledger.len());
             }
             // Surface a sample of the pulled paths in the log so drift is
             // visible without parsing tray counters.
@@ -449,6 +479,7 @@ pub fn spawn_reconciliation_tasks_for_roots(
     tray_state: SharedTrayState,
     materializer: crate::materializer::Materializer,
     shadow: Arc<crate::sync_shadow::ShadowStore>,
+    rejected_ledger: Arc<crate::rejected_ledger::RejectedLedger>,
 ) -> Vec<tauri::async_runtime::JoinHandle<()>> {
     recon_pairs_from_sync_roots(sync_roots, fallback_subscriber_id)
         .into_iter()
@@ -461,6 +492,7 @@ pub fn spawn_reconciliation_tasks_for_roots(
                 tray_state.clone(),
                 materializer.clone(),
                 shadow.clone(),
+                Arc::clone(&rejected_ledger),
             )
         })
         .collect()
@@ -481,6 +513,7 @@ pub fn spawn_reconciliation_task(
     tray_state: SharedTrayState,
     materializer: crate::materializer::Materializer,
     shadow: Arc<crate::sync_shadow::ShadowStore>,
+    rejected_ledger: Arc<crate::rejected_ledger::RejectedLedger>,
 ) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         let env = ProcessEnv;
@@ -513,6 +546,7 @@ pub fn spawn_reconciliation_task(
                 tray_state.clone(),
                 materializer.clone(),
                 shadow.clone(),
+                Arc::clone(&rejected_ledger),
             )
             .await;
             // Errors are already WARN-logged by run_reconciliation_pass;

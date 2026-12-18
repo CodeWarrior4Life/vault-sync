@@ -117,6 +117,14 @@ pub struct TrayState {
     /// indicator + the click-to-restart-and-apply menu item. Reset to None on
     /// the freshly-restarted (already-updated) binary.
     pub update_available: Option<String>,
+    /// WS-A A3 (TKT-fb5730c9, port of 6921108): distinct paths currently in
+    /// the rejected ledger (`rejected-ledger.json`), i.e. paths whose current
+    /// bytes the server refused and that reconciliation will not re-queue
+    /// within 24 h of the last rejection (or until their bytes change).
+    pub rejected_paths: u64,
+    /// WS-A A3: reconciliation pushes NOT queued because the path's current
+    /// sha equals its ledgered rejected sha inside the 24 h window.
+    pub reconcile_skipped_rejected: u64,
 }
 
 impl TrayState {
@@ -148,6 +156,8 @@ impl TrayState {
             last_recon_at: None,
             recon_in_progress: false,
             update_available: None,
+            rejected_paths: 0,
+            reconcile_skipped_rejected: 0,
         }
     }
 
@@ -252,6 +262,16 @@ impl TrayState {
     /// and stamps `last_recon_at` to now.
     pub fn set_recon_in_progress(&mut self, in_progress: bool) {
         self.recon_in_progress = in_progress;
+    }
+
+    /// WS-A A3: the rejected ledger's current distinct-path count.
+    pub fn set_rejected_paths(&mut self, n: usize) {
+        self.rejected_paths = n as u64;
+    }
+
+    /// WS-A A3: `n` reconciliation pushes were suppressed by the rejected ledger.
+    pub fn inc_reconcile_skipped_rejected(&mut self, n: u64) {
+        self.reconcile_skipped_rejected = self.reconcile_skipped_rejected.saturating_add(n);
     }
 
     pub fn note_recon_pass(&mut self, pulls: u64, pushes: u64) {

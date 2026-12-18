@@ -871,6 +871,37 @@ mod managed_mode_tests {
         assert_eq!(ledger, canon.join("reconcile-retry-ledger.json"));
     }
 
+    /// WS-A A3 (TKT-fb5730c9, port of 6921108): the 0.4.x construction site
+    /// (`reconciliation::load_rejected_ledger`, called once by `lib::run`)
+    /// passes a REAL file path - `rejected-ledger.json` in the same directory
+    /// as `reconcile-retry-ledger.json` - and a row recorded through that
+    /// instance survives a reload from the same site (a daemon restart).
+    #[test]
+    fn rejected_ledger_construction_site_persists_beside_retry_ledger() {
+        let dir = TempDir::new().unwrap();
+        let _env = ScopedConfigDirEnv::set(dir.path());
+        let canon = dunce::canonicalize(dir.path()).unwrap();
+
+        let path = crate::reconciliation::rejected_ledger_path();
+        assert_eq!(path, canon.join("rejected-ledger.json"));
+        assert_eq!(
+            path.parent(),
+            crate::reconciliation::retry_ledger_path().parent(),
+            "same directory as the retry ledger"
+        );
+
+        {
+            let l = crate::reconciliation::load_rejected_ledger();
+            assert!(l.is_empty());
+            l.record("notes/Untitled 1.canvas", "sha-x", 400, "invalid path")
+                .unwrap();
+        }
+        assert!(path.is_file(), "the construction site persisted to a real file");
+        let reloaded = crate::reconciliation::load_rejected_ledger();
+        assert_eq!(reloaded.len(), 1, "row survives a reload from the same site");
+        assert!(reloaded.should_suppress("notes/Untitled 1.canvas", "sha-x"));
+    }
+
     /// Spec §5.1 canonicalization: a SYMLINKED spelling of the same directory
     /// must resolve to the IDENTICAL config path (and hence the identical
     /// daemon.lock — asserted in managed_instance's own tests).
