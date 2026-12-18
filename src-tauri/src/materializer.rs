@@ -3528,9 +3528,18 @@ mod tests {
         std::fs::create_dir_all(base.join("V/research")).unwrap();
         std::fs::write(base.join("V/research/x.md"), b"x").unwrap();
         assert!(on_disk_case_matches(base, "V/research/x.md"));
-        assert!(!on_disk_case_matches(base, "V/Research/x.md"), "folder case differs");
-        assert!(!on_disk_case_matches(base, "V/research/X.md"), "file case differs");
-        assert!(!on_disk_case_matches(base, "v/research/x.md"), "top folder case differs");
+        assert!(
+            !on_disk_case_matches(base, "V/Research/x.md"),
+            "folder case differs"
+        );
+        assert!(
+            !on_disk_case_matches(base, "V/research/X.md"),
+            "file case differs"
+        );
+        assert!(
+            !on_disk_case_matches(base, "v/research/x.md"),
+            "top folder case differs"
+        );
         assert!(!on_disk_case_matches(base, "V/research/missing.md"));
         assert!(!on_disk_case_matches(base, "V/nofolder/x.md"));
     }
@@ -3586,7 +3595,10 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(names.iter().any(|n| n.starts_with("x.md.deleted-")), "{names:?}");
+        assert!(
+            names.iter().any(|n| n.starts_with("x.md.deleted-")),
+            "{names:?}"
+        );
     }
 
     #[test]
