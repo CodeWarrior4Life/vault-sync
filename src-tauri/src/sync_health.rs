@@ -460,6 +460,16 @@ pub enum StateHealthEvent {
         change_seq: u64,
         preserved: String,
     },
+    /// TKT-dfbd1580 A04-9.2: the rollout asks this host to observe but no
+    /// valid effective filter is held. The text lane is unaffected.
+    BlobFilterFailedClosed { sub: String, check: String },
+    /// TKT-dfbd1580 A04-9.4: the server's rollout epoch went backwards; every
+    /// role is `off` until the operator accepts the epoch.
+    RolloutEpochRegressed {
+        sub: String,
+        last_seen: u64,
+        served: u64,
+    },
 }
 
 impl StateHealthEvent {
@@ -479,6 +489,8 @@ impl StateHealthEvent {
             StateHealthEvent::PipelineFailed { .. } => "pipeline_failed",
             StateHealthEvent::SseAuthFailed { .. } => "sse_auth_failed",
             StateHealthEvent::BootAborted { .. } => "boot_aborted",
+            StateHealthEvent::BlobFilterFailedClosed { .. } => "blob_filter_failed_closed",
+            StateHealthEvent::RolloutEpochRegressed { .. } => "rollout_epoch_regressed",
             StateHealthEvent::StrandedJournal { .. } => "stranded_journal",
             StateHealthEvent::ShrinkGuardFired { .. } => "shrink_guard_fired",
         }
@@ -593,6 +605,23 @@ pub fn raise_state_event(e: StateHealthEvent) -> bool {
             delete = *delete,
             unparsed = *unparsed,
             "sync_health: stranded_journal (diagnose only; the file is left byte-identical)"
+        ),
+        StateHealthEvent::BlobFilterFailedClosed { sub, check } => tracing::error!(
+            sync_health_event = e.name(),
+            sub = %sub,
+            check = %check,
+            "sync_health: blob_filter_failed_closed (no blob-lane action; notes keep syncing)"
+        ),
+        StateHealthEvent::RolloutEpochRegressed {
+            sub,
+            last_seen,
+            served,
+        } => tracing::error!(
+            sync_health_event = e.name(),
+            sub = %sub,
+            last_seen = *last_seen,
+            served = *served,
+            "sync_health: rollout_epoch_regressed (every rollout role is off until the operator accepts the epoch)"
         ),
         StateHealthEvent::ShrinkGuardFired {
             path,

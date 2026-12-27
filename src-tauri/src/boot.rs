@@ -667,6 +667,18 @@ async fn run_boot(env: BootEnv) -> TaskEnd {
         .filter_map(|r| spawn_push_pipeline(&ctx, r.key))
         .collect();
 
+    // TKT-dfbd1580: the list-only blob observers. Separate Optional tasks:
+    // without a server that says `observe` they only ask and stay idle.
+    crate::blob_observe::spawn_observers(&crate::blob_observe::ObserveBoot {
+        sup: &sup,
+        nexus_url: &cfg.nexus_url,
+        top_sub: snapshot.top_sub(),
+        roots: &roots,
+        scope_roots: &ctx.scope_roots,
+        scope_excludes: &ctx.scope_excludes,
+        tray: &tray,
+    });
+
     // ---- B9: stranded-journal diagnosis (diagnose only, G-6). -----------
     diagnose_stranded(&snapshot);
 

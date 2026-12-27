@@ -18,6 +18,7 @@ USAGE:
   vault-sync-daemon                      Launch the GUI/daemon (default, unchanged)
   vault-sync-daemon pair    --url <URL> --root <VAULTS_ROOT> --mode <live|shadow|disabled> [--token <TOKEN>]
   vault-sync-daemon set-mode <live|shadow|disabled>
+  vault-sync-daemon rollout accept-epoch <N>
   vault-sync-daemon --version                          Print the daemon version and exit 0
   vault-sync-daemon --help
 
@@ -29,6 +30,10 @@ pair       Pair this host WITHOUT the GUI: verify the token against <URL>, persi
 set-mode   Change the materializer mode of an ALREADY-PAIRED host: loads the stored
            config + token and PATCHes the server-side subscriber. The running daemon
            picks the new mode up on its next start/health cycle.
+rollout accept-epoch
+           Accept a file-rollout epoch that went BACKWARDS (a restored server).
+           <N> must be the epoch the server serves now. The running daemon
+           applies it at its next check; no restart.
 ";
 
 /// v0.3.4: daily-rolling file appender at
@@ -166,6 +171,10 @@ enum CliCommand {
     SetMode {
         mode: String,
     },
+    /// TKT-dfbd1580 A04-9.4.
+    AcceptEpoch {
+        epoch: u64,
+    },
     /// `--version` / `-V`: print the crate version to stdout and exit 0.
     Version,
 }
@@ -199,6 +208,14 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
             validate_mode(&mode)?;
             Ok(CliCommand::SetMode { mode })
         }
+        Some("rollout") => match &args[1..] {
+            [verb, n] if verb == "accept-epoch" => Ok(CliCommand::AcceptEpoch {
+                epoch: n
+                    .parse()
+                    .map_err(|_| "rollout accept-epoch: <N> must be a whole number")?,
+            }),
+            _ => Err("rollout: expected `rollout accept-epoch <N>`".into()),
+        },
         // `--version` MUST precede the generic leading-flag fall-through
         // below, or it would launch the GUI. `version` (bare word) stays an
         // error like any unknown subcommand — the launcher passes the flag.
@@ -265,6 +282,7 @@ fn run_cli(cmd: CliCommand) -> ! {
                 mode,
             } => cli_pair(url, token, root, mode).await,
             CliCommand::SetMode { mode } => cli_set_mode(mode).await,
+            CliCommand::AcceptEpoch { epoch } => cli_accept_epoch(epoch).await,
             CliCommand::Gui => unreachable!("Gui is dispatched by main, not run_cli"),
             CliCommand::Version => unreachable!("Version is dispatched by main, not run_cli"),
         }
@@ -336,6 +354,12 @@ async fn cli_pair(
     Ok(())
 }
 
+async fn cli_accept_epoch(epoch: u64) -> Result<(), String> {
+    let done = vault_sync_daemon::blob_observe::accept_epoch_cli(epoch).await?;
+    println!("{done}");
+    Ok(())
+}
+
 async fn cli_set_mode(mode: String) -> Result<(), String> {
     let config_path = vault_sync_daemon::config::default_config_path();
     let cfg = vault_sync_daemon::config::Config::load_from(&config_path).map_err(|e| {
@@ -370,6 +394,24 @@ mod tests {
     #[test]
     fn no_args_is_gui() {
         assert_eq!(parse_cli(&[]), Ok(CliCommand::Gui));
+    }
+
+    #[test]
+    fn a04_9_4_rollout_accept_epoch_parses_only_its_exact_form() {
+        assert_eq!(
+            parse_cli(&v(&["rollout", "accept-epoch", "1042"])),
+            Ok(CliCommand::AcceptEpoch { epoch: 1042 })
+        );
+        for bad in [
+            &["rollout"][..],
+            &["rollout", "accept-epoch"],
+            &["rollout", "accept-epoch", "-1"],
+            &["rollout", "accept-epoch", "x"],
+            &["rollout", "accept-epoch", "1", "2"],
+            &["rollout", "set-epoch", "1"],
+        ] {
+            assert!(parse_cli(&v(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

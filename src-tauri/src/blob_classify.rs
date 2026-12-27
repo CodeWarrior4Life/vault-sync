@@ -272,6 +272,20 @@ impl CompiledFilter {
         Ok(f)
     }
 
+    /// Does any rule of `class` match `path` as given, composed or
+    /// decomposed? The observe manifest's own check of its carried list,
+    /// independent of the precedence in [`classify`].
+    pub fn hits(&self, class: RuleClass, path: &str) -> bool {
+        let forms = [
+            path.to_string(),
+            path.nfc().collect::<String>(),
+            path.nfd().collect::<String>(),
+        ];
+        forms
+            .iter()
+            .any(|p| self.first_match(class, &split_path(p)).is_some())
+    }
+
     fn first_match(&self, class: RuleClass, comps: &[Vec<char>]) -> Option<Arc<str>> {
         self.rules
             .iter()

@@ -9,6 +9,7 @@ pub mod auth_backoff;
 pub mod base_seq_store;
 pub mod blob_classify;
 pub mod blob_filter;
+pub mod blob_observe;
 pub mod blob_rollout;
 pub mod boot;
 pub mod canonical_form;

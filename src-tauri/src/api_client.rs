@@ -441,6 +441,14 @@ pub struct ChangesResponse {
     pub next_lsn: i64,
 }
 
+/// An undecoded reply ([`ApiClient::get_raw`]).
+#[derive(Debug, Clone, Default)]
+pub struct RawReply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 pub struct ApiClient {
     base_url: String,
     token: String,
@@ -559,6 +567,35 @@ impl ApiClient {
             }
             s => Err(ApiError::Server(s.as_u16())),
         }
+    }
+
+    /// TKT-dfbd1580: one GET whose status, headers and body are all evidence
+    /// (A04-9.1a), so nothing is mapped or decoded here. `Err` only when no
+    /// reply arrived.
+    pub async fn get_raw(&self, path: &str) -> Result<RawReply, ApiError> {
+        let resp = self
+            .http
+            .get(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let headers = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_string(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        let body = resp.bytes().await?.to_vec();
+        Ok(RawReply {
+            status,
+            headers,
+            body,
+        })
     }
 
     /// POST a local edit to the server. Mandate §5 push contract. See module

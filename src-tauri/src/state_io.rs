@@ -81,6 +81,10 @@ pub enum StateFile {
     BlobRollout,
     /// TKT-dfbd1580 A04-9.4: the operator's `accept-epoch` request.
     BlobAcceptEpoch,
+    /// TKT-dfbd1580 WP-3 item 6: the last complete observe manifest.
+    BlobManifest,
+    /// TKT-dfbd1580: known hashes, so an observe pass resumes.
+    BlobHashCache,
 }
 
 impl StateFile {
@@ -98,6 +102,8 @@ impl StateFile {
         StateFile::RejectedLedger,
         StateFile::BlobRollout,
         StateFile::BlobAcceptEpoch,
+        StateFile::BlobManifest,
+        StateFile::BlobHashCache,
     ];
 
     /// Fixed relative name: no `/`, no `..`, byte-identical to v1.
@@ -115,6 +121,8 @@ impl StateFile {
             StateFile::RejectedLedger => "rejected-ledger.json",
             StateFile::BlobRollout => "blob-rollout.json",
             StateFile::BlobAcceptEpoch => "blob-accept-epoch",
+            StateFile::BlobManifest => "blob-manifest.json",
+            StateFile::BlobHashCache => "blob-hash-cache.jsonl",
         }
     }
 

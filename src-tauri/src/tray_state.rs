@@ -89,6 +89,8 @@ pub struct TrayState {
     /// TKT-dfbd1580 A04-9.2/9.3: the effective-filter state. Starts
     /// `failed_closed` in every process.
     pub blob_filter_status: crate::blob_filter::BlobFilterStatus,
+    /// TKT-dfbd1580 WP-3 item 6: the list-only observer, per subscriber.
+    pub blob_observe: std::collections::BTreeMap<String, crate::blob_observe::BlobObserveStatus>,
     /// Number of `*.conflict-from-<dev>-<lsn>.md` files currently in the vault.
     pub conflict_unresolved: usize,
     /// Total post-write integrity-check failures (byte mismatch or parse fail).
@@ -178,6 +180,7 @@ impl TrayState {
             events_dropped_excludes: 0,
             events_dropped_nonmd_unrouted: 0,
             blob_filter_status: crate::blob_filter::BlobFilterStatus::FailedClosed,
+            blob_observe: std::collections::BTreeMap::new(),
             conflict_unresolved: 0,
             integrity_failures: 0,
             shrink_guard_fired: 0,

@@ -204,6 +204,23 @@ fn fire_writers(fx: &Fixture, f: StateFile, custody_on: bool) {
                 assert!(r.as_ref().is_err_and(|e| is_lost(&e.0)), "{r:?}");
             }
         }
+        StateFile::BlobManifest => {
+            fx.move_and_recreate();
+            let r = crate::blob_observe::store_manifest(
+                &fx.sd,
+                &crate::blob_observe::Manifest::default(),
+            );
+            if custody_on {
+                assert!(r.is_err());
+            }
+        }
+        StateFile::BlobHashCache => {
+            fx.move_and_recreate();
+            let r = crate::blob_observe::append_cache(&fx.sd, "{}\n");
+            if custody_on {
+                assert!(r.as_ref().is_err_and(|e| is_lost(&e.0)), "{r:?}");
+            }
+        }
     }
 }
 
@@ -606,6 +623,17 @@ fn t_cs2_30_owners_never_follow_planted_symlinks() {
             StateFile::BlobAcceptEpoch => {
                 assert!(crate::blob_rollout::read_accept_request(&sd).is_none());
                 assert!(crate::blob_rollout::write_accept_request(&sd, 1).is_err());
+            }
+            StateFile::BlobManifest => {
+                assert!(crate::blob_observe::load_manifest(&sd).is_none());
+                assert!(crate::blob_observe::store_manifest(
+                    &sd,
+                    &crate::blob_observe::Manifest::default()
+                )
+                .is_err());
+            }
+            StateFile::BlobHashCache => {
+                assert!(crate::blob_observe::append_cache(&sd, "x\n").is_err());
             }
         }
         assert_eq!(std::fs::read(&victim).unwrap(), b"ORIGINAL", "{f:?}");

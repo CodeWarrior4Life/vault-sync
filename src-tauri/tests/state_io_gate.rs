@@ -64,6 +64,8 @@ const STATE_FILE_NAMES: &[&str] = &[
     "rejected-ledger.json",
     "blob-rollout.json",
     "blob-accept-epoch",
+    "blob-manifest.json",
+    "blob-hash-cache.jsonl",
 ];
 
 const DISALLOWED_LINTS: &[&str] = &["clippy::disallowed_methods", "clippy::disallowed_method"];
