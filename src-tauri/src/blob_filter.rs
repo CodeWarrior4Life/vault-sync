@@ -12,9 +12,8 @@
 //! * **Valid effective filter (A04-9.1, A04-9.1a).** [`evaluate`] is the pure
 //!   check of the two server representations (metadata object and resolved
 //!   bytes). Every failure is `failed_closed`; representation failures carry
-//!   the `filter_representation_mismatch{check}` label. Fetching is not here
-//!   (the server routes do not exist yet, A04-12.5); the checks are testable
-//!   with stubbed replies.
+//!   the `filter_representation_mismatch{check}` label. Fetching is in
+//!   [`crate::blob_observe`]; the checks are testable with stubbed replies.
 //! * **Process state (A04-9.2, A04-9.3).** [`BlobFilterGate`] starts
 //!   `failed_closed` in every process and can only become valid through a
 //!   successful [`evaluate`] in that process. There is no constructor from
@@ -328,17 +327,18 @@ pub struct HttpReply<'a> {
 
 /// The rule grammar (WP-2 "C1 grammar", A02-8.14) a daemon build
 /// implements. A04-9.1 (e): rules parse under the grammar version the daemon
-/// implements, and any unknown key or rule class is invalid. This build
-/// implements none ([`IMPLEMENTED_GRAMMAR`]), so no filter can be valid in
-/// production until the grammar lands.
+/// implements, and any unknown key or rule class is invalid.
 pub trait RuleGrammar {
     fn grammar_version(&self) -> i128;
     /// `Err(reason)` on any unknown key, unknown rule class or malformed rule.
     fn check_rules(&self, rules: &[Json]) -> Result<(), String>;
 }
 
-/// The grammar this build implements: none (WP-2 has not shipped).
-pub const IMPLEMENTED_GRAMMAR: Option<&'static dyn RuleGrammar> = None;
+/// The grammar this build implements: version 1 as PROPOSED in
+/// [`crate::blob_classify`]. WP-2 owns the real one; a server that ships
+/// another shape or version fails closed here.
+pub const IMPLEMENTED_GRAMMAR: Option<&'static dyn RuleGrammar> =
+    Some(&crate::blob_classify::GrammarV1);
 
 /// The check that failed. [`Check::label`] is the stable counter label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -383,6 +383,9 @@ pub enum Check {
     GrammarUnsupported,
     /// A04-9.1 (e): a rule has an unknown key or class.
     RuleInvalid,
+    /// A04-9.1 (f): metadata and rollout state still name different policy
+    /// versions after every refetch of one cycle. Not valid, and not a page.
+    VersionUnsettled,
 }
 
 impl Check {
@@ -409,7 +412,19 @@ impl Check {
             Check::RulesEquality => "rules_equality",
             Check::GrammarUnsupported => "grammar_unsupported",
             Check::RuleInvalid => "rule_invalid",
+            Check::VersionUnsettled => "version_unsettled",
         }
+    }
+
+    /// A04-9.1a (f): the failures a promotion between the two GETs can
+    /// produce (metadata at V, resolved at V+1). The caller refetches both
+    /// before it applies one of these. A status, content-type or byte-form
+    /// failure is not a race and is applied at once.
+    pub fn may_be_version_race(self) -> bool {
+        matches!(
+            self,
+            Check::Etag | Check::VersionHeader | Check::BodySha | Check::RulesEquality
+        )
     }
 
     /// True iff this failure counts as `filter_representation_mismatch{check}`
@@ -591,7 +606,7 @@ fn evaluate_inner(
     }))
 }
 
-fn field<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+pub(crate) fn field<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
     obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
@@ -1008,14 +1023,17 @@ mod tests {
         }
     }
 
+    /// The production grammar fails closed on rules that lack the mandatory
+    /// entries (`RULES` has two of them) and on any other grammar version.
     #[test]
-    fn a04_9_1_e_this_build_implements_no_grammar_so_nothing_is_valid() {
-        let g = IMPLEMENTED_GRAMMAR;
-        assert!(g.is_none());
+    fn a04_9_1_e_the_implemented_grammar_fails_closed() {
+        assert_eq!(failed(good().run(IMPLEMENTED_GRAMMAR)), Check::RuleInvalid);
+        let body = canonical_body().replace(r#""grammar_version":1"#, r#""grammar_version":2"#);
         assert_eq!(
-            failed(good().run(IMPLEMENTED_GRAMMAR)),
+            failed(with_body(&body).run(IMPLEMENTED_GRAMMAR)),
             Check::GrammarUnsupported
         );
+        assert_eq!(failed(good().run(None)), Check::GrammarUnsupported);
     }
 
     // ---- A04-9 negative tests ------------------------------------------------
@@ -1463,6 +1481,7 @@ mod tests {
             Check::RulesEquality,
             Check::GrammarUnsupported,
             Check::RuleInvalid,
+            Check::VersionUnsettled,
         ];
         let labels: HashSet<&str> = all.iter().map(|c| c.label()).collect();
         assert_eq!(labels.len(), all.len());
