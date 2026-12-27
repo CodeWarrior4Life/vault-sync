@@ -2,7 +2,7 @@
 # TKT-2b6125ff step 0 server read. Typed ONCE on link. Checks srv_far.sh, streams it over one ssh. No retry.
 set -u; umask 077
 cd "$(dirname "$0")" || exit 9
-W=d24b5bd2d68e71a793a33ec372ac8528f5c8c8a648a29842eaf270ff018f5c8f
+W=0e49e036fab2dd5c5f7c9aca894a7703d47cd6707d7ab020becee3615fca22e4
 [ "$(sha256sum srv_far.sh | cut -c1-64)" = "$W" ] || { echo "== FRAME SUM MISMATCH, nothing run"; exit 9; }
 [ ! -e srv_out.txt ] || { echo "== OUTPUT EXISTS, nothing run"; exit 9; }
 echo "== FRAME start $(date -u +%FT%TZ)"

@@ -27,7 +27,7 @@ FROM p LEFT JOIN public.vault_notes v ON starts_with(v.path, p.pre) GROUP BY 1,2
 \echo S2 every folder on the server with more than one spelling (live md): spellings
 WITH n AS (SELECT string_to_array(path,'/') a FROM public.vault_notes WHERE path LIKE '%.md' AND path NOT LIKE '%#chunk\_%'),
  d AS (SELECT DISTINCT array_to_string(a[1:i],'/') f FROM n, generate_series(1, cardinality(a)-1) i)
-SELECT string_agg(f,' <> ' ORDER BY f) FROM d GROUP BY lower(f) HAVING count(*)>1 ORDER BY 1 LIMIT 60;
+SELECT string_agg(f,' <> ' ORDER BY f COLLATE "C") FROM d GROUP BY lower(f) HAVING count(*)>1 ORDER BY lower(f) COLLATE "C" LIMIT 60;
 \echo S3 notes that differ only in case (0 expected, the index forbids it)
 SELECT count(*) FROM (SELECT 1 FROM public.vault_notes WHERE path LIKE '%.md' AND path NOT LIKE '%#chunk\_%' GROUP BY lower(path) HAVING count(*)>1) x;
 \echo S4 open delete records: all|with a live note at another spelling|of those in pairs 1 to 5
