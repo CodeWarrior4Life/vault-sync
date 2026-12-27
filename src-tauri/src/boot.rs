@@ -914,7 +914,7 @@ pub(crate) fn push_watcher_config(
     managed: bool,
 ) -> file_watcher::FileWatcherConfig {
     file_watcher::FileWatcherConfig {
-        allowed_extensions: vec!["md".into(), "canvas".into()],
+        allowed_extensions: crate::blob_filter::text_lane_extensions(),
         scope_roots,
         scope_excludes,
         debounce_ms: 500,
@@ -1013,7 +1013,7 @@ fn spawn_push_pipeline(ctx: &PipelineCtx, key: RootKey) -> Option<WatchHandle> {
 
     let managed = managed_instance::is_managed_mode();
     let mut push_cfg = push_client::PushClientConfig {
-        allowed_extensions: vec![".md".into(), ".canvas".into()],
+        allowed_extensions: crate::blob_filter::text_lane_suffixes(),
         strip_frontmatter_fields_for_diff: vec!["updated".into()],
         max_retry_attempts: 5,
         initial_backoff_ms: 500,

@@ -120,7 +120,7 @@ pub struct VerifyRepairConfig {
 impl Default for VerifyRepairConfig {
     fn default() -> Self {
         Self {
-            allowed_extensions: vec![".md".into(), ".canvas".into()],
+            allowed_extensions: crate::blob_filter::text_lane_suffixes(),
             // MUST stay aligned with file_watcher::HARDCODED_EXCLUDES — the live
             // watcher and this startup reconcile walk are two enqueue paths into
             // the SAME push pipeline; if one excludes a tree and the other does
@@ -213,6 +213,11 @@ pub struct VerifyRepairReport {
     /// (`blob_note_vocab_answer{state}`).
     #[serde(default)]
     pub blob_note_vocab_answer: std::collections::BTreeMap<String, u64>,
+    /// TKT-dfbd1580 A04-7.2 / A04-9.6: well-formed blob-lane answers
+    /// (`lane: "blob"`, blob vocabulary) for a non-text-lane path. This build
+    /// has no blob lane, so they cause no action either; counted, not silent.
+    #[serde(default)]
+    pub blob_answer_unrouted: u64,
     pub errors: Vec<(String, String)>,
     pub elapsed_ms: u64,
 
@@ -623,13 +628,27 @@ impl VerifyRepair {
                 .map(|m| m.content_hash.as_str())
                 .unwrap_or("");
             let shadow_hash = self.shadow.as_ref().and_then(|s| s.get(&delta.path));
-            let Some(dir) = decide_direction_for_path(
-                &delta.path,
-                &delta.state,
-                local_hash,
-                server_hash,
-                shadow_hash.as_deref(),
-            ) else {
+            // TKT-dfbd1580 A04-7.1: a note-lane item never carries `lane`, so
+            // an item that does is not a note answer, whatever its path.
+            let dir = if delta.lane.is_some() {
+                None
+            } else {
+                decide_direction_for_path(
+                    &delta.path,
+                    &delta.state,
+                    local_hash,
+                    server_hash,
+                    shadow_hash.as_deref(),
+                )
+            };
+            let Some(dir) = dir else {
+                let lane = delta.lane.as_ref().and_then(|l| l.as_str());
+                if !crate::blob_filter::is_text_lane(&delta.path)
+                    && crate::blob_filter::is_blob_lane_answer(lane, &delta.state)
+                {
+                    report.blob_answer_unrouted = report.blob_answer_unrouted.saturating_add(1);
+                    continue;
+                }
                 // TKT-dfbd1580 A04-7.2: a note-vocabulary answer for a
                 // non-text-lane path. No delete, no pull, no push; counted,
                 // logged once per path per day.
@@ -2787,6 +2806,43 @@ mod tests {
                 report.blob_note_vocab_answer
             );
         }
+    }
+
+    /// A04-7.1: an item carrying `lane` is never a note answer. A `lane:
+    /// "blob"` item on a text path queues nothing (its `missing-on-server`
+    /// would otherwise push); a well-formed blob answer for a `.png` is
+    /// counted apart; a wrong-state or malformed `lane` counts as a
+    /// vocabulary mismatch. The batch still decodes.
+    #[tokio::test]
+    async fn a04_7_1_items_with_a_lane_key_never_act_on_notes() {
+        let vault = TempDir::new().unwrap();
+        write_file(vault.path(), "notes/a.md", b"alpha");
+        write_file(vault.path(), "notes/b.md", b"beta");
+        let mut srv = Server::new_async().await;
+        let _m = srv
+            .mock("POST", "/api/sync/reconcile-batch")
+            .with_status(200)
+            .with_body(
+                r#"{"deltas":[{"path":"notes/a.md","state":"missing-on-server","lane":"blob"},{"path":"att/a.png","state":"drift","server_hash":"cafe","lane":"blob"},{"path":"att/b.png","state":"deleted-on-server","lane":"blob"},{"path":"att/c.png","state":"match","lane":7},{"path":"notes/b.md","state":"missing-on-server","lane":null}]}"#,
+            )
+            .create_async()
+            .await;
+        let (vr, journal, _jd) =
+            make_vr(vault.path().to_path_buf(), &srv.url(), test_config()).await;
+        let report = vr.run().await.unwrap();
+        assert_eq!(
+            journal.len(),
+            1,
+            "only notes/b.md (no lane) is a note answer"
+        );
+        assert_eq!(report.pulls_attempted, 0);
+        assert_eq!(report.blob_answer_unrouted, 1, "att/a.png");
+        assert_eq!(
+            report.blob_note_vocab_answer.values().sum::<u64>(),
+            3,
+            "{:?}",
+            report.blob_note_vocab_answer
+        );
     }
 
     /// A04-7.2: the pure guard. A non-text-lane path never gets a direction

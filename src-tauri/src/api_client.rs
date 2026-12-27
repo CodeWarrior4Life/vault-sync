@@ -400,6 +400,11 @@ pub struct ReconcileDelta {
     pub state: String,
     #[serde(default)]
     pub server_hash: Option<String>,
+    /// TKT-dfbd1580 A04-7.1: `"blob"` on every blob-lane item, absent on
+    /// every note-lane item. Kept as a raw value so a malformed `lane` can
+    /// never fail the decode of a whole (note-lane) batch.
+    #[serde(default)]
+    pub lane: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

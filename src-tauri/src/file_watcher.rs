@@ -93,9 +93,6 @@ pub fn storage_key_for<'a>(route: Option<&str>, rel: &'a str) -> std::borrow::Co
     }
 }
 
-/// Default allowed text extensions (lowercase, no leading dot).
-pub const DEFAULT_ALLOWED_EXTENSIONS: &[&str] = &["md"];
-
 #[derive(Debug, Clone)]
 pub struct FileWatcherConfig {
     /// Lowercase, no leading dot. Match is case-insensitive against the path's
@@ -129,10 +126,7 @@ pub struct FileWatcherConfig {
 impl Default for FileWatcherConfig {
     fn default() -> Self {
         Self {
-            allowed_extensions: DEFAULT_ALLOWED_EXTENSIONS
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            allowed_extensions: crate::blob_filter::text_lane_extensions(),
             scope_roots: Vec::new(),
             scope_excludes: Vec::new(),
             debounce_ms: 500,

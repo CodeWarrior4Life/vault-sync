@@ -90,7 +90,7 @@ pub struct PushClientConfig {
 impl Default for PushClientConfig {
     fn default() -> Self {
         Self {
-            allowed_extensions: vec![".md".into(), ".canvas".into()],
+            allowed_extensions: crate::blob_filter::text_lane_suffixes(),
             strip_frontmatter_fields_for_diff: vec!["updated".into()],
             max_retry_attempts: 5,
             initial_backoff_ms: 500,

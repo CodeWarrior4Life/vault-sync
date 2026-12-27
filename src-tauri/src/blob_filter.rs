@@ -40,6 +40,44 @@ use sha2::{Digest, Sha256};
 /// the ruling.
 pub const TEXT_LANE_EXTENSIONS: &[&str] = &["md", "canvas"];
 
+/// WP-3 item 1 / A04-12.1: the ONE source for every configured text-lane list
+/// that takes extensions WITHOUT a leading dot (the watcher config). The five
+/// literals it replaces (`boot.rs` x2, `push_client.rs`, `verify_repair.rs`,
+/// `file_watcher.rs`) are gone.
+pub fn text_lane_extensions() -> Vec<String> {
+    TEXT_LANE_EXTENSIONS.iter().map(|e| e.to_string()).collect()
+}
+
+/// [`text_lane_extensions`] WITH the leading dot (the push client and the
+/// reconcile walk).
+pub fn text_lane_suffixes() -> Vec<String> {
+    TEXT_LANE_EXTENSIONS
+        .iter()
+        .map(|e| format!(".{e}"))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Note-vocabulary guard (A04-7)
+// ---------------------------------------------------------------------------
+
+/// A04-7.2: the only states a blob-lane `/reconcile-batch` item may carry.
+pub const BLOB_ANSWER_STATES: &[&str] = &[
+    "match",
+    "drift",
+    "missing_on_server",
+    "missing_on_host",
+    "tombstoned_on_server",
+];
+
+/// A04-7.1/7.2: true iff an item is a well-formed blob-lane answer: it names
+/// `lane: "blob"` exactly and carries a blob-vocabulary state. The state
+/// string alone never decides (`match` and `drift` are spelled identically in
+/// both vocabularies).
+pub fn is_blob_lane_answer(lane: Option<&str>, state: &str) -> bool {
+    lane == Some("blob") && BLOB_ANSWER_STATES.contains(&state)
+}
+
 /// A04-9.1a (f): a version race is refetched at most this many times, then
 /// the daemon stays `failed_closed` until the next cycle.
 pub const MAX_REPRESENTATION_REFETCH: u32 = 3;
@@ -758,6 +796,38 @@ mod tests {
         assert_eq!(basename_extension("a."), "");
         assert_eq!(basename_extension("a.tar.gz"), "gz");
         assert_eq!(basename_extension(""), "");
+    }
+
+    /// WP-3 item 1: both list forms come from the one constant.
+    #[test]
+    fn wp3_1_text_lane_lists_have_one_source() {
+        assert_eq!(text_lane_extensions(), vec!["md", "canvas"]);
+        assert_eq!(text_lane_suffixes(), vec![".md", ".canvas"]);
+        assert_eq!(
+            crate::file_watcher::FileWatcherConfig::default().allowed_extensions,
+            text_lane_extensions()
+        );
+        assert_eq!(
+            crate::push_client::PushClientConfig::default().allowed_extensions,
+            text_lane_suffixes()
+        );
+        assert_eq!(
+            crate::verify_repair::VerifyRepairConfig::default().allowed_extensions,
+            text_lane_suffixes()
+        );
+    }
+
+    /// A04-7.2: both the `lane` key and the state must hold.
+    #[test]
+    fn a04_7_2_blob_answer_needs_lane_and_blob_state() {
+        for s in BLOB_ANSWER_STATES {
+            assert!(is_blob_lane_answer(Some("blob"), s), "{s}");
+            assert!(!is_blob_lane_answer(None, s), "{s} without lane");
+            assert!(!is_blob_lane_answer(Some("note"), s), "{s} wrong lane");
+        }
+        for s in ["missing-on-server", "deleted-on-server", "quarantined", ""] {
+            assert!(!is_blob_lane_answer(Some("blob"), s), "{s}");
+        }
     }
 
     // ---- strict parse and canonical render (A04-9.1a (c), (f)) -------------

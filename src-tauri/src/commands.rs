@@ -134,6 +134,9 @@ pub async fn verify_repair_with(
             let e = combined.blob_note_vocab_answer.entry(state).or_insert(0);
             *e = e.saturating_add(n);
         }
+        combined.blob_answer_unrouted = combined
+            .blob_answer_unrouted
+            .saturating_add(report.blob_answer_unrouted);
         combined.errors.extend(report.errors);
         combined.elapsed_ms += report.elapsed_ms;
     }
