@@ -77,6 +77,10 @@ pub enum StateFile {
     ReconcileRetryLedger,
     /// WS-A A3 (TKT-17fc22e5): permanently rejected pushes, config scope.
     RejectedLedger,
+    /// TKT-dfbd1580 A04-9.4: the last-seen rollout epoch and page marks.
+    BlobRollout,
+    /// TKT-dfbd1580 A04-9.4: the operator's `accept-epoch` request.
+    BlobAcceptEpoch,
 }
 
 impl StateFile {
@@ -92,6 +96,8 @@ impl StateFile {
         StateFile::PauseMarker,
         StateFile::ReconcileRetryLedger,
         StateFile::RejectedLedger,
+        StateFile::BlobRollout,
+        StateFile::BlobAcceptEpoch,
     ];
 
     /// Fixed relative name: no `/`, no `..`, byte-identical to v1.
@@ -107,6 +113,8 @@ impl StateFile {
             StateFile::PauseMarker => "delete-burst-PAUSED",
             StateFile::ReconcileRetryLedger => "reconcile-retry-ledger.json",
             StateFile::RejectedLedger => "rejected-ledger.json",
+            StateFile::BlobRollout => "blob-rollout.json",
+            StateFile::BlobAcceptEpoch => "blob-accept-epoch",
         }
     }
 

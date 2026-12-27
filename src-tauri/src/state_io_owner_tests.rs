@@ -189,6 +189,21 @@ fn fire_writers(fx: &Fixture, f: StateFile, custody_on: bool) {
             // Config scope, same writer discipline as the retry ledger.
             fx.move_and_recreate();
         }
+        StateFile::BlobRollout => {
+            let mut g = crate::blob_rollout::EpochGate::load(&fx.sd);
+            fx.move_and_recreate();
+            let v = g.observe(7);
+            if custody_on {
+                assert_eq!(v, crate::blob_rollout::EpochVerdict::NotPersisted);
+            }
+        }
+        StateFile::BlobAcceptEpoch => {
+            fx.move_and_recreate();
+            let r = crate::blob_rollout::write_accept_request(&fx.sd, 7);
+            if custody_on {
+                assert!(r.as_ref().is_err_and(|e| is_lost(&e.0)), "{r:?}");
+            }
+        }
     }
 }
 
@@ -576,6 +591,21 @@ fn t_cs2_30_owners_never_follow_planted_symlinks() {
                 let l = crate::rejected_ledger::RejectedLedger::load(&sd);
                 assert!(l.is_empty());
                 let _ = l.record("a", "sha", 400, "b");
+            }
+            StateFile::BlobRollout => {
+                let mut g = crate::blob_rollout::EpochGate::load(&sd);
+                assert_eq!(
+                    g.observe(1),
+                    crate::blob_rollout::EpochVerdict::Regressed {
+                        last_seen: u64::MAX,
+                        page: true
+                    },
+                    "an unreadable record never adopts an epoch by itself"
+                );
+            }
+            StateFile::BlobAcceptEpoch => {
+                assert!(crate::blob_rollout::read_accept_request(&sd).is_none());
+                assert!(crate::blob_rollout::write_accept_request(&sd, 1).is_err());
             }
         }
         assert_eq!(std::fs::read(&victim).unwrap(), b"ORIGINAL", "{f:?}");

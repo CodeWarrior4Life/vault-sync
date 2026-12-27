@@ -62,6 +62,8 @@ const STATE_FILE_NAMES: &[&str] = &[
     "delete-burst-PAUSED",
     "reconcile-retry-ledger.json",
     "rejected-ledger.json",
+    "blob-rollout.json",
+    "blob-accept-epoch",
 ];
 
 const DISALLOWED_LINTS: &[&str] = &["clippy::disallowed_methods", "clippy::disallowed_method"];
