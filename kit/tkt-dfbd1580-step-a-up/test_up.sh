@@ -6,14 +6,15 @@ mk(){ mkdir -p "$(dirname "$1")"; printf '%s' "$2" > "$1"; }
 mkdir S A B
 mk S/docs/have.pdf server; mk S/Pics/x.png x
 mk A/docs/have.pdf localdiff; mk A/docs/new.pdf new1; mk A/deep/er/é.pdf accent; mk A/pics/y.png y; mk A/hold/p.pdf secret; mk A/gone.pdf bye
-mk A/differ.bin 1; mk B/differ.bin 22; mk A/Case/a.bin a; mk B/case/b.bin b; mk B/onlyb.bin bb; mk A/big.bin "$(head -c 3000 /dev/zero | tr '\0' z)"; mk B/docs/new.pdf new1
+mk A/care/Zoë/scan.pdf s; mk A/differ.bin 1; mk B/differ.bin 22; mk A/Case/a.bin a; mk B/case/b.bin b; mk B/onlyb.bin bb; mk A/big.bin "$(head -c 3000 /dev/zero | tr '\0' z)"; mk B/docs/new.pdf new1
 mk A/.trash/gone.pdf bye; ln -s /etc/passwd A/link.pdf; mk A/$'nl\nname.bin' n
 for h in S A B; do python3 -I "$OD" list $h > $h.bin 2>/dev/null; done
 mkdir d; (cd d; python3 -I "$OD" diff 0 ../S.bin A=../A.bin B=../B.bin >/dev/null)
-python3 -I "$UP" trash A > tr.bin 2>/dev/null; echo "hold" > hold.txt
+python3 -I "$UP" trash A > tr.bin 2>/dev/null; echo "hold" > hold.txt; printf "sha20:%s\n" "$(printf "care/Zoë" | sha256sum | cut -c1-20)" >> hold.txt
 python3 -I "$UP" pick out hold.txt tr.bin A=d/A.missing_new_plain.list B=d/B.missing_new_plain.list > pick.txt; ok "pick ends ok" 'grep -q "END pick ok" pick.txt'
 has(){ tr '\0' '\n' < "$1" 2>/dev/null | cut -f4 | grep -qxF "$2"; }
 ok "held: hold list" 'has out/held.hold_list.list hold/p.pdf'; ok "held: trash" 'has out/held.in_a_trash.list gone.pdf'
+ok "held: by hash" 'has out/held.hold_list.list care/Zoë/scan.pdf && ! has out/send.A.list care/Zoë/scan.pdf && grep -q "hashes_met=1" pick.txt'
 ok "held: hosts differ" 'has out/held.hosts_differ_in_size.list differ.bin'; ok "held: two spellings" 'has out/held.two_spellings.list Case/a.bin && has out/held.two_spellings.list case/b.bin'
 ok "same file once" 'has out/send.A.list docs/new.pdf && ! has out/send.B.list docs/new.pdf'
 before=$(cd S; find . -type f -exec sha256sum {} + | sort)

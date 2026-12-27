@@ -8,7 +8,8 @@ Never overwrites, never deletes a vault file, never follows a symlink.
   up.py send ROOT < sendlist          (source host) framed stream to stdout
   up.py recv ROOT STAGING RECEIPT FLOOR_GIB MAX_GIB dry|write < stream   (server)
 
-HOLDFILE: one relative folder or file per line; it and everything under it waits.
+HOLDFILE: one relative folder or file per line; it and everything under it waits. A line
+  "sha20:<20 hex>" names it by the first 20 signs of sha256 over the NFC path instead.
 Lists are the closed files made by one_disk.py: size, mtime, ctime, path, NUL-ended.
 Stream: b"F size mtime pathlen\\n" path data sha256(32)  ...  b"E count\\n"
 """
@@ -40,8 +41,17 @@ def newfile(path):
 
 def pick(out, holdf, trashf, hosts):
     os.mkdir(out, 0o700)
-    hold = [fold(l.strip().strip("/")) for l in open(holdf, encoding="utf-8") if l.strip() and not l.startswith("#")]
-    if not hold: raise SystemExit("END HOLD FILE EMPTY")
+    lines = [l.strip().strip("/") for l in open(holdf, encoding="utf-8") if l.strip() and not l.startswith("#")]
+    hold = [fold(l) for l in lines if not l.startswith("sha20:")]; hh = {l[6:] for l in lines if l.startswith("sha20:")}
+    if any(len(x) != 20 or set(x) - set("0123456789abcdef") for x in hh): raise SystemExit("END HOLD FILE BAD HASH")
+    hit = set()
+    def by_hash(p):
+        parts = nfc(p).split("/")
+        for i in range(1, len(parts) + 1):
+            x = hashlib.sha256("/".join(parts[:i]).encode("utf-8", "surrogateescape")).hexdigest()[:20]
+            if x in hh: hit.add(x); return True
+        return False
+    if not lines: raise SystemExit("END HOLD FILE EMPTY")
     tpath, tname = set(), set()
     for s, _, _, p in records(open(trashf, "rb").read()):
         tpath.add(fold(p)); tname.add((fold(p.rsplit("/", 1)[-1]), s))
@@ -52,7 +62,7 @@ def pick(out, holdf, trashf, hosts):
     for q, rows in seen.items():
         h, s, m, c, p = rows[0]
         if not clean(p): why = "bad_path"
-        elif any(q == x or q.startswith(x + "/") for x in hold): why = "hold_list"
+        elif any(q == x or q.startswith(x + "/") for x in hold) or any(by_hash(r[4]) for r in rows): why = "hold_list"
         elif q in tpath or (q.rsplit("/", 1)[-1], s) in tname: why = "in_a_trash"
         elif len({nfc(r[4]) for r in rows}) > 1: why = "two_spellings"
         elif len({r[1] for r in rows}) > 1: why = "hosts_differ_in_size"
@@ -76,6 +86,7 @@ def pick(out, holdf, trashf, hosts):
             with newfile(f"{out}/{tag}.{k}.list") as f:
                 for _, s, m, c, p in sorted(rows, key=lambda r: r[4]): f.write(b"%d\t%d\t%d\t%s\0" % (s, m, c, os.fsencode(p)))
             print(f"{tag} {k}: files={len(rows)} GiB={sum(r[1] for r in rows)/G:.3f} over512MB={sum(r[1] > G//2 for r in rows)}")
+    print(f"hold: names={len(hold)} hashes={len(hh)} hashes_met={len(hit)}")
     print("END pick ok"); return 0
 
 def trash(root):
