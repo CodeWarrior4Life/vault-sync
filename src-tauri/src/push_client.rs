@@ -154,6 +154,14 @@ pub enum SkipReason {
     /// so conflict artifacts written INSIDE a managed root never become
     /// payload. Never produced in vault mode.
     ManagedConflictArtifact,
+    /// TKT-8aeb9ef1 C2: the push lost the CAS (409), the refetch then wrote
+    /// the server head to the canonical file, and no copy was minted: a clean
+    /// pull, an alignment, or a head that contains every local byte.
+    ConvergedToServer,
+    /// TKT-8aeb9ef1 C2: the push lost the CAS (409) and the refetched head is
+    /// byte-identical to the local file: the server already holds our bytes
+    /// (typically a lost ack).
+    AlreadyOnServer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,11 +188,59 @@ pub enum FailureReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushOutcome {
-    Sent { seq: u64, content_hash: String },
-    Merged { merged_content: String },
-    ConflictMarkers { merged_content: String },
+    Sent {
+        seq: u64,
+        content_hash: String,
+    },
+    Merged {
+        merged_content: String,
+    },
+    ConflictMarkers {
+        merged_content: String,
+    },
     Skipped(SkipReason),
+    /// TKT-8aeb9ef1 C2: the push lost the CAS (409) and a materializer arm
+    /// resolved it without minting a copy: local content is preserved and a
+    /// compensating push is queued. Acked, and not a failure.
+    Resolved(ResolvedArm),
     Failed(FailureReason),
+}
+
+/// TKT-8aeb9ef1 C2: the materializer arm that resolved a push-side 409.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedArm {
+    /// The head is a line-prefix of local: local kept, superset pushed up.
+    AppendArmA,
+    /// Both sides appended after a verified base: merged locally, pushed up.
+    AppendArmB,
+    /// The head only dropped the frontmatter: local kept, pushed up.
+    AntiStripArm1,
+}
+
+/// TKT-8aeb9ef1 C1: what the 409 handler does with the pushed bytes before the
+/// refetch may write the canonical file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreStashDecision {
+    /// Nothing to preserve: no content, or the canonical file is identical.
+    NotNeeded,
+    /// The pushed bytes are a strict raw byte-prefix of the canonical file.
+    PrefixOfCanonical { on_disk_len: usize },
+    /// The bytes may exist nowhere else: mint the copy.
+    Preserve,
+}
+
+/// TKT-8aeb9ef1 C2: everything one push-side 409 did, for its accounting.
+#[derive(Debug, Clone, Default)]
+struct ConflictResolution {
+    /// What the materializer did with the refetched head. `None`: refetch or
+    /// materialize error, terminal 409+404, or no materializer wired.
+    outcome: Option<crate::materializer::MaterializeOutcome>,
+    /// The copy minted from the pushed bytes, if any.
+    pre_stash: Option<PathBuf>,
+    /// A copy was needed but could not be written. Never reported as resolved.
+    pre_stash_failed: bool,
+    /// C1 suppressed the copy: `(pushed_len, pushed_sha256)`.
+    pre_stash_suppressed: Option<(usize, String)>,
 }
 
 /// TKT-8fc0b2a4 (A5): the push drain's auth-failure cooldown - fail loud,
@@ -309,6 +365,10 @@ pub struct PushClient {
     /// the path. Reconciliation consults it before re-queueing. `None` = no
     /// recording (unit tests / degraded wiring).
     rejected_ledger: Option<Arc<crate::rejected_ledger::RejectedLedger>>,
+    /// TKT-8aeb9ef1: every 409 resolution, so tests assert the C1 decision
+    /// from the struct instead of from captured logs.
+    #[cfg(test)]
+    conflict_resolutions: std::sync::Mutex<Vec<ConflictResolution>>,
 }
 
 impl PushClient {
@@ -337,6 +397,8 @@ impl PushClient {
             drain_hook: None,
             stash_quarantine_dir: None,
             rejected_ledger: None,
+            #[cfg(test)]
+            conflict_resolutions: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -758,6 +820,7 @@ impl PushClient {
                     | PushOutcome::Merged { .. }
                     | PushOutcome::ConflictMarkers { .. }
                     | PushOutcome::Skipped(_)
+                    | PushOutcome::Resolved(_)
                     // Sync Contract v1 [I47]: ACK on every terminal outcome
                     // INCLUDING Unauthorized and Forbidden (NACK only on
                     // NetworkExhausted); [I48]: no retry/backoff on
@@ -911,6 +974,9 @@ impl PushClient {
                     }
                     PushOutcome::Skipped(r) => {
                         tracing::debug!(path = %evt.path, reason=?r, "push skipped");
+                    }
+                    PushOutcome::Resolved(arm) => {
+                        tracing::info!(path = %evt.path, ?arm, "push 409 resolved without a copy; compensating push queued");
                     }
                     PushOutcome::Failed(r) => {
                         tracing::warn!(path = %evt.path, reason=?r, "push failed");
@@ -1305,39 +1371,41 @@ impl PushClient {
                     // failure is logged and the conflict still surfaces, but we
                     // never block on it. Only stash real content (a Delete carries
                     // none).
-                    // R1/R3 (TKT-372e31b2): stash ONLY when the stash would
-                    // actually preserve something. See
-                    // `stash_would_preserve_bytes` - the unconditional form was
-                    // the dominant false-conflict generator fleet-wide.
-                    if !content_bytes.is_empty()
-                        && self.stash_would_preserve_bytes(&evt.path, &content_bytes)
-                    {
-                        self.stash_local_on_conflict(&evt.path, &content_bytes);
-                    }
+                    // R1/R3 (TKT-372e31b2) + C1 (TKT-8aeb9ef1): stash ONLY when
+                    // the stash would actually preserve something. See
+                    // `pre_stash_decision` - the unconditional form was the
+                    // dominant false-conflict generator fleet-wide.
+                    let mut resolution =
+                        self.pre_stash_on_conflict(&evt.path, &content_bytes, &drained_sha);
                     // R2/R4 (causal gate, TKT-166e1c07): under
                     // NEXUS_FF_SYNC_CONVERGENCE a 409 means our declared base_seq
                     // was unknown (None -> fail-closed, R4) or stale/forged vs the
                     // current head; flag-off it is the base_hash CAS losing. The
                     // contract is the same either way: refetch the current server
                     // version and MERGE, never blind-retry or overwrite. The
-                    // losing local bytes are already stashed above (never dropped);
+                    // losing local bytes are stashed above or still on disk;
                     // now converge the canonical file to the server head
                     // (byte-verified) and learn the fresh observed base_seq (R3).
                     // R1 (TKT-f74edf99): pass the head hash the 409 named so the
                     // refetch can bind the verified receipt to the exact revision
                     // (a body that hashes to some OTHER head is refused).
-                    self.refetch_and_merge_on_conflict(
-                        &evt.path,
-                        expected_hash.as_deref(),
-                        evt.action,
-                    )
-                    .await;
-                    // Still surface the conflict so Burn C accounting counts it
-                    // (R6) and the journal entry is acked (the edit survives as the
-                    // stash, not an infinite blind retry).
-                    return PushOutcome::Failed(FailureReason::ConflictUnrecoverable {
-                        expected_hash,
-                    });
+                    resolution.outcome = self
+                        .refetch_and_merge_on_conflict(
+                            &evt.path,
+                            expected_hash.as_deref(),
+                            evt.action,
+                        )
+                        .await;
+                    #[cfg(test)]
+                    self.conflict_resolutions
+                        .lock()
+                        .unwrap()
+                        .push(resolution.clone());
+                    // C2 (TKT-8aeb9ef1): account the 409 by what happened. Every
+                    // value returned here is acked: the content survives at the
+                    // canonical path, in the merge or in a copy, so there is no
+                    // blind retry.
+                    return self.account_conflict(&evt.path, &resolution, expected_hash);
                 }
                 // S5 (v0.4.28): the server's min-daemon-version gate rejected
                 // this daemon (HTTP 426). Fail LOUDLY, arm the drain cooldown,
@@ -1414,14 +1482,6 @@ impl PushClient {
         })
     }
 
-    /// D4 (S511, TKT-2dc9a17e): preserve the local bytes that lost a server
-    /// CAS-409 race as a `<stem>.conflict-from-<device>-<seq>.md` sibling,
-    /// BEFORE the journal entry is acked/consumed, so a losing local edit is
-    /// never silently dropped. `change_seq` is unknown on a bare 409 (we only
-    /// get `expected_hash`), so the stash uses `0`; the conflict copy is then
-    /// excluded from sync by name (D5) and surfaced in the tray count.
-    /// Best-effort: any stash error is logged, never fatal (the conflict is
-    /// still surfaced to the caller).
     /// R1/R3 (TKT-372e31b2): would a `.conflict-from-*` stash of `pushed_bytes`
     /// actually PRESERVE anything?
     ///
@@ -1441,11 +1501,25 @@ impl PushClient {
     /// * Field corroboration (2026-07-29 Convergence operation): "the 'losing'
     ///   bytes stashed to `conflict-from-*` are byte-identical to local".
     ///
-    /// So: stash iff the pushed bytes are NOT what the canonical path currently
-    /// holds (or the file is gone / unreadable, in which case the bytes exist
-    /// nowhere else and MUST be preserved - that is the genuine D4 case).
+    /// So: stash iff the canonical path does not PRESERVE the pushed bytes (or
+    /// the file is gone / unreadable, in which case the bytes exist nowhere else
+    /// and MUST be preserved - that is the genuine D4 case).
     ///
-    /// Why skipping is safe when they ARE identical (no silent loss, I-83 holds).
+    /// C1 (TKT-8aeb9ef1): "preserved" is wider than "identical". An append-only
+    /// file usually grows while its multi-megabyte upload is in flight; the
+    /// pushed bytes are then an exact beginning of the live file and a copy is
+    /// redundant. The test is raw `starts_with`: no newline or encoding
+    /// tolerance, so any other difference still mints the copy. It applies only
+    /// where the append arms run (`Materializer::append_arms_active`) and only
+    /// if the materializer writes the very file read here; otherwise the test
+    /// is plain inequality, as before.
+    ///
+    /// Accepted race (spec 4.1): a local rewrite that lands between this read
+    /// and the materializer's locked read supersedes the snapshot uncopied. It
+    /// is the same host's newer edit of the same file.
+    ///
+    /// Why skipping is safe (no silent loss, I-83 holds). With L the on-disk
+    /// bytes, the pushed bytes are L or a prefix of L.
     /// The only thing that can destroy those bytes afterwards is the
     /// `refetch_and_merge_on_conflict` materialize below, and every branch of it
     /// preserves them (re-verified against the v0.4.36 rewrite of that path —
@@ -1453,10 +1527,11 @@ impl PushClient {
     ///
     /// | materializer decision | outcome for the bytes |
     /// | --- | --- |
-    /// | `Conflict` (R4/R5) | stashes the CURRENT local bytes (== `pushed_bytes`) BEFORE overwriting |
+    /// | `Conflict` (R4/R5) | stashes the CURRENT local bytes L BEFORE overwriting |
     /// | `PreserveLocalEdit` (R2, incl. the causal arm) | no overwrite at all |
     /// | `PullClean` (R3) | local == last-synced shadow, so the bytes were never a local edit |
     /// | `Noop` / `AlignedToCanonical` (R1/D1) | content-identical by definition |
+    /// | `Wrote` over a local line-prefix of the head (TKT-ddff1877) | the head contains every byte of L |
     /// | `GuardPreserveLocalPushUp` (anti-strip ARM 1, TKT-989ad5f2) | local preserved + compensating push |
     /// | `AppendPreservedPushUp` (append ARM A, TKT-ddff1877) | local preserved (head is a line-prefix of it) + compensating push |
     /// | `Merged` (append ARM B, TKT-ddff1877) | local rewritten to base+server_tail+local_tail (superset of both) + compensating push |
@@ -1467,19 +1542,139 @@ impl PushClient {
     /// i.e. the overwrite-time stash inside the materializer is the real floor;
     /// this pre-stash is only needed for bytes that are NOT at their canonical
     /// path, and that is exactly the condition tested here.
-    fn stash_would_preserve_bytes(&self, wire_path: &str, pushed_bytes: &[u8]) -> bool {
+    fn pre_stash_decision(&self, wire_path: &str, pushed_bytes: &[u8]) -> PreStashDecision {
+        // A Delete carries no content.
+        if pushed_bytes.is_empty() {
+            return PreStashDecision::NotNeeded;
+        }
         let abs = self.vault_root.join(forward_slash_to_path(wire_path));
         match std::fs::read(&abs) {
-            // Identical to the live canonical file => a stash would duplicate
-            // the winner. Skip it.
-            Ok(on_disk) => on_disk != pushed_bytes,
-            // Missing / unreadable => these bytes may exist ONLY in the journal
-            // event. Preserve them (the genuine S511 D4 case).
-            Err(_) => true,
+            Ok(on_disk) if on_disk == pushed_bytes => PreStashDecision::NotNeeded,
+            Ok(on_disk)
+                if self.append_arms_active_for(wire_path) && on_disk.starts_with(pushed_bytes) =>
+            {
+                PreStashDecision::PrefixOfCanonical {
+                    on_disk_len: on_disk.len(),
+                }
+            }
+            // Different bytes, or missing / unreadable: these bytes may exist
+            // ONLY in the journal event (the genuine S511 D4 case).
+            Ok(_) | Err(_) => PreStashDecision::Preserve,
         }
     }
 
-    fn stash_local_on_conflict(&self, wire_path: &str, local_bytes: &[u8]) {
+    /// The materializer, if its Live target for `wire_path` is the file this
+    /// client pushes. The daemon hands ONE materializer, rooted at the primary
+    /// root, to every root's client; for a secondary root its outcomes describe
+    /// another file, so neither C1 nor C2 may rely on them.
+    fn materializer_for(&self, wire_path: &str) -> Option<&crate::materializer::Materializer> {
+        let abs = self.vault_root.join(forward_slash_to_path(wire_path));
+        self.materializer
+            .as_ref()
+            .filter(|m| m.live_path_for(wire_path) == abs)
+    }
+
+    /// C1 gate: exactly the gate under which the materializer's append arms run.
+    fn append_arms_active_for(&self, wire_path: &str) -> bool {
+        self.materializer_for(wire_path)
+            .is_some_and(|m| m.append_arms_active())
+    }
+
+    /// Preserve the pushed bytes of a 409 unless the canonical file already
+    /// does, and report which of the two happened.
+    fn pre_stash_on_conflict(
+        &self,
+        wire_path: &str,
+        pushed_bytes: &[u8],
+        pushed_sha256: &str,
+    ) -> ConflictResolution {
+        let mut resolution = ConflictResolution::default();
+        match self.pre_stash_decision(wire_path, pushed_bytes) {
+            PreStashDecision::NotNeeded => {}
+            PreStashDecision::PrefixOfCanonical { on_disk_len } => {
+                // The ONLY record of the suppressed snapshot (lazy events
+                // journal no body): acceptance check AC-2 re-derives
+                // preservation from these fields.
+                tracing::info!(
+                    path = %wire_path,
+                    pushed_len = pushed_bytes.len(),
+                    pushed_sha256 = %pushed_sha256,
+                    on_disk_len,
+                    "CAS-409: pushed bytes are a prefix of the canonical file — no pre-stash (TKT-8aeb9ef1 C1)"
+                );
+                resolution.pre_stash_suppressed =
+                    Some((pushed_bytes.len(), pushed_sha256.to_string()));
+            }
+            PreStashDecision::Preserve => {
+                resolution.pre_stash = self.stash_local_on_conflict(wire_path, pushed_bytes);
+                resolution.pre_stash_failed = resolution.pre_stash.is_none();
+            }
+        }
+        resolution
+    }
+
+    /// C2 (TKT-8aeb9ef1): the push outcome of a 409. Gated on Live mode alone,
+    /// NOT on `VAULT_SYNC_APPEND_ARMS`: this is accounting, and in Live mode a
+    /// `Wrote` is a genuine vault outcome whatever the switch says. So the
+    /// switch restores the pre-C1 WRITE behaviour but keeps these outcome names;
+    /// only a binary rollback restores the old names.
+    fn account_conflict(
+        &self,
+        wire_path: &str,
+        resolution: &ConflictResolution,
+        expected_hash: Option<String>,
+    ) -> PushOutcome {
+        use crate::materializer::{MaterializeOutcome as M, SkipReason as S};
+        let live = self
+            .materializer_for(wire_path)
+            .is_some_and(|m| m.is_live());
+        if live
+            && matches!(
+                &resolution.outcome,
+                Some(
+                    M::IntegrityFailed { .. }
+                        | M::Merged {
+                            enqueued_push: false,
+                            ..
+                        }
+                        | M::Skipped(
+                            S::AppendPreservedPushUp {
+                                enqueued_push: false
+                            } | S::GuardPreserveLocalPushUp {
+                                enqueued_push: false
+                            }
+                        )
+                )
+            )
+        {
+            tracing::warn!(
+                path = %wire_path,
+                outcome = ?resolution.outcome,
+                "push 409 NOT resolved: integrity check failed or the compensating push could not be queued"
+            );
+        }
+        let out = conflict_push_outcome(live, resolution, expected_hash);
+        tracing::debug!(
+            path = %wire_path,
+            live,
+            outcome = ?out,
+            pre_stash_minted = resolution.pre_stash.is_some(),
+            pre_stash_suppressed = resolution.pre_stash_suppressed.is_some(),
+            "push 409 accounted (TKT-8aeb9ef1 C2)"
+        );
+        out
+    }
+
+    /// D4 (S511, TKT-2dc9a17e): preserve the local bytes that lost a server
+    /// CAS-409 race as a `<stem>.conflict-from-<device>-<seq>.md` sibling,
+    /// BEFORE the journal entry is acked/consumed, so a losing local edit is
+    /// never silently dropped. `change_seq` is unknown on a bare 409 (we only
+    /// get `expected_hash`), so the stash uses `0`; the conflict copy is then
+    /// excluded from sync by name (D5) and surfaced in the tray count.
+    /// Best-effort: any stash error is logged, never fatal (the conflict is
+    /// still surfaced to the caller).
+    /// Returns the copy's path, or `None` if it could not be written.
+    fn stash_local_on_conflict(&self, wire_path: &str, local_bytes: &[u8]) -> Option<PathBuf> {
         let stasher = crate::conflict_stash::ConflictStash::new(
             self.vault_root.clone(),
             crate::conflict_stash::ConflictPolicy::NewerWins,
@@ -1501,6 +1696,7 @@ impl PushClient {
                     stash = %stash.display(),
                     "push_client: CAS-409 conflict, stashed losing local bytes before ack (S511 D4)"
                 );
+                Some(stash)
             }
             Err(e) => {
                 tracing::warn!(
@@ -1508,6 +1704,7 @@ impl PushClient {
                     error = ?e,
                     "push_client: CAS-409 conflict stash FAILED, local bytes may be at risk"
                 );
+                None
             }
         }
     }
@@ -1686,21 +1883,23 @@ impl PushClient {
     /// land + verify (R3), and only from the server response's `change_seq`
     /// (never a local assumption). Never blind-retries and never overwrites an
     /// unobserved local edit: the losing local bytes are stashed by the caller
-    /// BEFORE this runs. Best-effort and fail-honest: with no materializer wired,
-    /// or on a fetch/materialize error, convergence falls to the next reconcile
-    /// pull and the conflict is still surfaced to the accounting layer (R6).
+    /// BEFORE this runs, unless the canonical file preserves them (C1).
+    /// Best-effort and fail-honest: with no materializer wired, or on a
+    /// fetch/materialize error, convergence falls to the next reconcile pull and
+    /// the conflict is still surfaced to the accounting layer (R6). Returns the
+    /// materializer's outcome, `None` when it produced none.
     async fn refetch_and_merge_on_conflict(
         &self,
         path: &str,
         expected_head_hash: Option<&str>,
         action: PushAction,
-    ) {
+    ) -> Option<crate::materializer::MaterializeOutcome> {
         let Some(mat) = &self.materializer else {
             tracing::info!(
                 path,
                 "409 refetch/merge: no materializer wired - conflict surfaced, pull converges next pass"
             );
-            return;
+            return None;
         };
         match self.api.fetch_note(path).await {
             Ok(payload) => {
@@ -1723,37 +1922,44 @@ impl PushClient {
                     // UNCONDITIONALLY, including on Skipped(LocalEditPreserved)
                     // where nothing was recorded — a false all-clear. Report the
                     // receipt result and the materialize outcome, truthfully.
-                    Ok(outcome) => match &receipt {
-                        ReceiptOutcome::Recorded { seq } => tracing::info!(
+                    Ok(outcome) => {
+                        match &receipt {
+                            ReceiptOutcome::Recorded { seq } => tracing::info!(
+                                path,
+                                ?outcome,
+                                base_seq = seq,
+                                "409 refetch/merge: VERIFIED read-receipt recorded (retry authorised); merge outcome as shown (R1/R3)"
+                            ),
+                            ReceiptOutcome::VerifyFailed => tracing::warn!(
+                                path,
+                                ?outcome,
+                                "409 refetch/merge: refetched body FAILED hash verification - NO baseline recorded (fail-closed); pull converges next pass (R1/R3)"
+                            ),
+                            ReceiptOutcome::Unverifiable => tracing::warn!(
+                                path,
+                                ?outcome,
+                                "409 refetch/merge: server omitted revision seq / enriched body - NO baseline recorded (fail-closed) (R1/R3)"
+                            ),
+                        }
+                        Some(outcome)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
                             path,
-                            ?outcome,
-                            base_seq = seq,
-                            "409 refetch/merge: VERIFIED read-receipt recorded (retry authorised); merge outcome as shown (R1/R3)"
-                        ),
-                        ReceiptOutcome::VerifyFailed => tracing::warn!(
-                            path,
-                            ?outcome,
-                            "409 refetch/merge: refetched body FAILED hash verification - NO baseline recorded (fail-closed); pull converges next pass (R1/R3)"
-                        ),
-                        ReceiptOutcome::Unverifiable => tracing::warn!(
-                            path,
-                            ?outcome,
-                            "409 refetch/merge: server omitted revision seq / enriched body - NO baseline recorded (fail-closed) (R1/R3)"
-                        ),
-                    },
-                    Err(e) => tracing::warn!(
-                        path,
-                        error = %e,
-                        "409 refetch/merge: materialize failed - pull converges next reconcile pass"
-                    ),
+                            error = %e,
+                            "409 refetch/merge: materialize failed - pull converges next reconcile pass"
+                        );
+                        None
+                    }
                 }
             }
             Err(ApiError::NotFound(_)) => {
                 // R5 / F-B3.3 terminal 409+404 (TKT-989ad5f2): our push lost the
                 // CAS (409) AND the refetch shows the server has NO row (404).
-                // The losing local bytes are already stashed by the caller
-                // (never dropped). Resolve EXPLICITLY — never a silent
-                // drop-and-requeue that re-drifts and re-409s every pass:
+                // The losing local bytes are stashed by the caller or still at
+                // the canonical path (never dropped). Resolve EXPLICITLY —
+                // never a silent drop-and-requeue that re-drifts and re-409s
+                // every pass:
                 //   1. Clear the stale shadow + lineage (fail-closed, R4).
                 //   2. Per tombstone: a DELETE that 404s is already gone
                 //      server-side -> accept-delete. A CREATE/MODIFY has NO
@@ -1788,12 +1994,16 @@ impl PushClient {
                         );
                     }
                 }
+                None
             }
-            Err(e) => tracing::warn!(
-                path,
-                error = %e,
-                "409 refetch/merge: refetch failed - pull converges next reconcile pass"
-            ),
+            Err(e) => {
+                tracing::warn!(
+                    path,
+                    error = %e,
+                    "409 refetch/merge: refetch failed - pull converges next reconcile pass"
+                );
+                None
+            }
         }
     }
 
@@ -1909,6 +2119,63 @@ enum ReceiptOutcome {
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+/// C2 (TKT-8aeb9ef1): map one 409 resolution to its push outcome. PURE and
+/// exhaustive on purpose: a new materializer outcome must be classified here.
+///
+/// A minted copy, or a needed copy that could not be written, is always a
+/// conflict, whatever the materializer did next. Outside Live mode every row
+/// keeps the old name: a `Wrote` there converged the shadow tree, not the vault.
+fn conflict_push_outcome(
+    live: bool,
+    resolution: &ConflictResolution,
+    expected_hash: Option<String>,
+) -> PushOutcome {
+    use crate::materializer::{MaterializeOutcome as M, SkipReason as S};
+    let unrecoverable = PushOutcome::Failed(FailureReason::ConflictUnrecoverable { expected_hash });
+    if !live || resolution.pre_stash.is_some() || resolution.pre_stash_failed {
+        return unrecoverable;
+    }
+    let Some(outcome) = &resolution.outcome else {
+        return unrecoverable;
+    };
+    match outcome {
+        M::Wrote { .. } | M::AlignedToCanonical { .. } => {
+            PushOutcome::Skipped(SkipReason::ConvergedToServer)
+        }
+        M::Merged {
+            enqueued_push: true,
+            ..
+        } => PushOutcome::Resolved(ResolvedArm::AppendArmB),
+        M::Merged {
+            enqueued_push: false,
+            ..
+        }
+        | M::Stashed { .. }
+        | M::IntegrityFailed { .. } => unrecoverable,
+        M::Skipped(reason) => match reason {
+            S::IdenticalToLocal => PushOutcome::Skipped(SkipReason::AlreadyOnServer),
+            S::AppendPreservedPushUp {
+                enqueued_push: true,
+            } => PushOutcome::Resolved(ResolvedArm::AppendArmA),
+            S::GuardPreserveLocalPushUp {
+                enqueued_push: true,
+            } => PushOutcome::Resolved(ResolvedArm::AntiStripArm1),
+            S::AppendPreservedPushUp {
+                enqueued_push: false,
+            }
+            | S::GuardPreserveLocalPushUp {
+                enqueued_push: false,
+            }
+            | S::LocalEditPreserved
+            | S::ConflictStormBreakerOpen
+            | S::ShadowScopeSuspect
+            | S::DisabledMode
+            | S::SubstrateRefused { .. }
+            | S::ChunkPseudoPath => unrecoverable,
+        },
+    }
+}
 
 /// R4 / F-B3.2 (TKT-989ad5f2): resolve the wire CAS base for a push from its
 /// three-state `PushBase` and the shadow-store hash for the path. PURE +
@@ -5621,6 +5888,26 @@ mod tests {
         Arc<crate::base_seq_store::BaseSeqStore>,
         Arc<ShadowStore>,
     ) {
+        let fx = make_append_client_with(base_url, journal, MaterializerMode::Live, true);
+        (fx.client, fx.vault, fx.bs, fx.shadow)
+    }
+
+    struct AppendFx {
+        client: PushClient,
+        vault: TempDir,
+        _ws: TempDir,
+        _sdir: TempDir,
+        bs: Arc<crate::base_seq_store::BaseSeqStore>,
+        shadow: Arc<ShadowStore>,
+    }
+
+    /// [`make_append_client`] with the two gates C1 and C2 depend on.
+    fn make_append_client_with(
+        base_url: &str,
+        journal: Arc<JournalOwner>,
+        mode: MaterializerMode,
+        append_arms_enabled: bool,
+    ) -> AppendFx {
         let vault = TempDir::new().unwrap();
         let ws = TempDir::new().unwrap();
         let sdir = TempDir::new().unwrap();
@@ -5636,11 +5923,12 @@ mod tests {
         let mat = Materializer::new(
             vault.path().to_path_buf(),
             None,
-            MaterializerMode::Live,
+            mode,
             ws.path().to_path_buf(),
             "sub-test".into(),
             MaterializerConfig {
                 device_id: "dev-test".into(),
+                append_arms_enabled,
                 ..Default::default()
             },
         )
@@ -5660,7 +5948,14 @@ mod tests {
         .with_base_seq_store(bs.clone())
         .with_read_receipt_store(rr)
         .with_materializer(mat);
-        (client, vault, bs, shadow)
+        AppendFx {
+            client,
+            vault,
+            _ws: ws,
+            _sdir: sdir,
+            bs,
+            shadow,
+        }
     }
 
     fn conflict_forks_under(root: &std::path::Path) -> Vec<PathBuf> {
@@ -5762,18 +6057,11 @@ mod tests {
         bs.record_adopted("01_Notes/rec.md", 1000);
         shadow.record("01_Notes/rec.md", &sha256_hex(b"line A\n"));
 
-        // Round 1: the 409 + refetch. Surfaced as ConflictUnrecoverable for
-        // accounting (R6), but NOTHING is forked or overwritten.
+        // Round 1: the 409 + refetch. Accounted as resolved by ARM A
+        // (TKT-8aeb9ef1 C2); NOTHING is forked or overwritten.
         let out1 = client.drain_once().await;
         assert_eq!(out1.len(), 1);
-        assert!(
-            matches!(
-                out1[0].1,
-                PushOutcome::Failed(FailureReason::ConflictUnrecoverable { .. })
-            ),
-            "the 409 is still surfaced, got {:?}",
-            out1[0].1
-        );
+        assert_eq!(out1[0].1, PushOutcome::Resolved(ResolvedArm::AppendArmA));
         assert!(
             conflict_forks_under(vault.path()).is_empty(),
             "NO conflict-from fork may be minted for a stale-head 409"
@@ -5825,6 +6113,691 @@ mod tests {
             std::fs::read(vault.path().join("01_Notes/rec.md")).unwrap(),
             local
         );
+    }
+
+    // ---------- TKT-8aeb9ef1 WP-1: C1 (pre-stash predicate) + C2 (409 accounting) ----------
+
+    const WP1_REL: &str = "01_Notes/rec.md";
+
+    struct Wp1 {
+        srv: mockito::ServerGuard,
+        fx: AppendFx,
+        journal: Arc<JournalOwner>,
+        _jdir: TempDir,
+        file: PathBuf,
+        /// What `GET /api/sync/note` serves: (body, change_seq).
+        head: Arc<StdMutex<(String, i64)>>,
+    }
+
+    impl Wp1 {
+        /// The canonical file holds `on_disk`; one LAZY watcher event for it is
+        /// journaled, so the pushed bytes are whatever the drain reads.
+        async fn new(mode: MaterializerMode, arms: bool, on_disk: &str, shadow_of: &str) -> Self {
+            let mut srv = Server::new_async().await;
+            let (jdir, journal) =
+                make_journal_with(vec![r2_watcher_evt(WP1_REL, PushAction::Modify, b"")]);
+            let fx = make_append_client_with(&srv.url(), journal.clone(), mode, arms);
+            let file = fx.vault.path().join(WP1_REL);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, on_disk).unwrap();
+            fx.shadow.record(WP1_REL, &sha256_hex(shadow_of.as_bytes()));
+            let head = Arc::new(StdMutex::new((String::new(), 0)));
+            let served = head.clone();
+            srv.mock("GET", "/api/sync/note")
+                .match_query(mockito::Matcher::Any)
+                .with_status(200)
+                .with_body_from_request(move |_| {
+                    let (body, seq) = served.lock().unwrap().clone();
+                    serde_json::json!({
+                        "path": WP1_REL,
+                        "frontmatter": {},
+                        "body": body,
+                        "sha256": sha256_hex(body.as_bytes()),
+                        "modified": null,
+                        "file_mtime": null,
+                        "created": null,
+                        "change_seq": seq,
+                        "enriched_body": body,
+                    })
+                    .to_string()
+                    .into_bytes()
+                })
+                .create_async()
+                .await;
+            Self {
+                srv,
+                fx,
+                journal,
+                _jdir: jdir,
+                file,
+                head,
+            }
+        }
+
+        /// The server head is `head` at `seq`. A push declaring `base` as its
+        /// CAS base gets a 409, and `during_upload` runs BEFORE that 409 is
+        /// returned: the deterministic form of "the file changed while the
+        /// upload was in flight".
+        async fn conflict_on(
+            &mut self,
+            base: &str,
+            head: &str,
+            seq: i64,
+            during_upload: impl Fn(&std::path::Path) + Send + Sync + 'static,
+        ) -> mockito::Mock {
+            *self.head.lock().unwrap() = (head.to_string(), seq);
+            let reply = format!(r#"{{"expected_hash":"{}"}}"#, sha256_hex(head.as_bytes()));
+            let file = self.file.clone();
+            self.srv
+                .mock("POST", "/api/sync/push")
+                .match_body(mockito::Matcher::PartialJsonString(format!(
+                    r#"{{"base_hash":"{}"}}"#,
+                    sha256_hex(base.as_bytes())
+                )))
+                .with_status(409)
+                .with_body_from_request(move |_| {
+                    during_upload(&file);
+                    reply.clone().into_bytes()
+                })
+                .expect(1)
+                .create_async()
+                .await
+        }
+
+        /// The server accepts exactly `content` pushed over `base`.
+        async fn accept_on(&mut self, base: &str, content: &str, seq: i64) -> mockito::Mock {
+            let sha = sha256_hex(content.as_bytes());
+            self.srv
+                .mock("POST", "/api/sync/push")
+                .match_body(mockito::Matcher::PartialJsonString(format!(
+                    r#"{{"base_hash":"{}","content":"{}"}}"#,
+                    sha256_hex(base.as_bytes()),
+                    B64.encode(content)
+                )))
+                .with_status(200)
+                .with_body(format!(
+                    r#"{{"status":"accepted","seq":1,"content_hash":"{sha}","server_hash":"{sha}","server_seq":{seq},"merged_content":null,"message":null}}"#
+                ))
+                .expect(1)
+                .create_async()
+                .await
+        }
+
+        /// Drain once, expecting exactly one event.
+        async fn drain_one(&self) -> PushOutcome {
+            let mut out = self.fx.client.drain_once().await;
+            assert_eq!(out.len(), 1, "{out:?}");
+            out.remove(0).1
+        }
+
+        /// What the most recent 409 did.
+        fn last_resolution(&self) -> ConflictResolution {
+            let all = self.fx.client.conflict_resolutions.lock().unwrap();
+            all.last().cloned().expect("a 409 was handled")
+        }
+
+        fn live(&self) -> String {
+            std::fs::read_to_string(&self.file).unwrap()
+        }
+
+        fn forks(&self) -> Vec<PathBuf> {
+            conflict_forks_under(self.fx.vault.path())
+        }
+
+        /// The journal holds exactly one compensating push over `head`.
+        fn assert_compensating_push_over(&self, head: &str) {
+            let queued = self.journal.drain(10).unwrap();
+            assert_eq!(queued.len(), 1, "{queued:?}");
+            assert_eq!(
+                queued[0].0.base_hash,
+                PushBase::KnownBase(sha256_hex(head.as_bytes()))
+            );
+        }
+    }
+
+    fn append_to(file: &std::path::Path, text: &str) {
+        let mut bytes = std::fs::read(file).unwrap();
+        bytes.extend_from_slice(text.as_bytes());
+        std::fs::write(file, bytes).unwrap();
+    }
+
+    fn suppressed(pushed: &str) -> Option<(usize, String)> {
+        Some((pushed.len(), sha256_hex(pushed.as_bytes())))
+    }
+
+    fn is_unrecoverable(o: &PushOutcome) -> bool {
+        matches!(
+            o,
+            PushOutcome::Failed(FailureReason::ConflictUnrecoverable { .. })
+        )
+    }
+
+    /// T-1, the ticket shape: the recorder grows during the upload and the head
+    /// is a stale prefix of it.
+    #[tokio::test]
+    async fn wp1_t1_file_grown_during_upload_mints_no_copy_and_resolves_arm_a() {
+        let pushed = "line A\nline B\nline C\n";
+        let head = "line A\nline B\n";
+        let mut t = Wp1::new(MaterializerMode::Live, true, pushed, "line A\n").await;
+        let m = t
+            .conflict_on("line A\n", head, 1001, |f| append_to(f, "line D\n"))
+            .await;
+
+        assert_eq!(
+            t.drain_one().await,
+            PushOutcome::Resolved(ResolvedArm::AppendArmA)
+        );
+        m.assert_async().await;
+        assert!(t.forks().is_empty(), "{:?}", t.forks());
+        assert_eq!(t.live(), "line A\nline B\nline C\nline D\n");
+        t.assert_compensating_push_over(head);
+
+        // AC-2's derivation: the logged (len, sha) re-derive from the live file.
+        let r = t.last_resolution();
+        assert_eq!(r.pre_stash_suppressed, suppressed(pushed));
+        assert_eq!(r.pre_stash, None);
+        let (len, sha) = r.pre_stash_suppressed.unwrap();
+        assert_eq!(sha, sha256_hex(&t.live().as_bytes()[..len]));
+    }
+
+    /// T-1 with the head EXACTLY equal to the shadow, as spec section 7 words
+    /// it. That is R2 (local edit, server unchanged), not a conflict, so no arm
+    /// runs: still no copy and nothing overwritten, but not `Resolved`.
+    #[tokio::test]
+    async fn wp1_t1_head_equal_to_shadow_mints_no_copy() {
+        let head = "line A\nline B\n";
+        let mut t = Wp1::new(
+            MaterializerMode::Live,
+            true,
+            "line A\nline B\nline C\n",
+            head,
+        )
+        .await;
+        let _m = t
+            .conflict_on(head, head, 1001, |f| append_to(f, "line D\n"))
+            .await;
+
+        let out = t.drain_one().await;
+        assert!(is_unrecoverable(&out), "{out:?}");
+        assert!(t.forks().is_empty(), "{:?}", t.forks());
+        assert_eq!(t.live(), "line A\nline B\nline C\nline D\n");
+    }
+
+    /// T-2: two appenders on the push leg.
+    #[tokio::test]
+    async fn wp1_t2_two_appenders_merge_without_a_copy() {
+        let base = "# rec\n- base\n";
+        let head = "# rec\n- base\n- server 1\n- server 2\n";
+        let pushed = "# rec\n- base\n- local 1\n";
+        let mut t = Wp1::new(MaterializerMode::Live, true, pushed, base).await;
+        let _m = t
+            .conflict_on(base, head, 1001, |f| append_to(f, "- local 2\n"))
+            .await;
+
+        assert_eq!(
+            t.drain_one().await,
+            PushOutcome::Resolved(ResolvedArm::AppendArmB)
+        );
+        assert!(t.forks().is_empty(), "{:?}", t.forks());
+        assert_eq!(
+            t.live(),
+            "# rec\n- base\n- server 1\n- server 2\n- local 1\n- local 2\n"
+        );
+        assert_eq!(t.last_resolution().pre_stash_suppressed, suppressed(pushed));
+        t.assert_compensating_push_over(head);
+    }
+
+    /// T-2b: three writers over two 409 rounds, with the round-1 compensating
+    /// push accepted in between. The accept advances the shadow, so round 2's
+    /// verified base is the whole round-1 merge.
+    #[tokio::test]
+    async fn wp1_t2b_three_writers_two_rounds_every_line_once() {
+        let base = "# rec\n- base\n";
+        let head1 = "# rec\n- base\n- r1\n";
+        let merged1 = "# rec\n- base\n- r1\n- local 1\n- local 2\n";
+        let head2 = "# rec\n- base\n- r1\n- local 1\n- local 2\n- r2\n";
+        let merged2 = "# rec\n- base\n- r1\n- local 1\n- local 2\n- r2\n- local 3\n- local 4\n";
+        let mut t = Wp1::new(
+            MaterializerMode::Live,
+            true,
+            "# rec\n- base\n- local 1\n",
+            base,
+        )
+        .await;
+
+        let _c1 = t
+            .conflict_on(base, head1, 1001, |f| append_to(f, "- local 2\n"))
+            .await;
+        assert_eq!(
+            t.drain_one().await,
+            PushOutcome::Resolved(ResolvedArm::AppendArmB)
+        );
+        assert_eq!(t.live(), merged1);
+        let a1 = t.accept_on(head1, merged1, 1002).await;
+        let out = t.drain_one().await;
+        assert!(matches!(out, PushOutcome::Sent { .. }), "{out:?}");
+        a1.assert_async().await;
+
+        // Round 2.
+        append_to(&t.file, "- local 3\n");
+        t.journal
+            .append(r2_watcher_evt(WP1_REL, PushAction::Modify, b""))
+            .unwrap();
+        assert_eq!(
+            crate::append_merge::verified_common_base(
+                t.live().as_bytes(),
+                head2.as_bytes(),
+                &t.fx.shadow.get(WP1_REL).unwrap()
+            ),
+            Some(merged1.len()),
+            "round 2's verified base is the accepted round-1 merge"
+        );
+        let _c2 = t
+            .conflict_on(merged1, head2, 1003, |f| append_to(f, "- local 4\n"))
+            .await;
+        assert_eq!(
+            t.drain_one().await,
+            PushOutcome::Resolved(ResolvedArm::AppendArmB)
+        );
+        assert_eq!(t.live(), merged2);
+        assert!(t.forks().is_empty(), "{:?}", t.forks());
+        let a2 = t.accept_on(head2, merged2, 1004).await;
+        let out = t.drain_one().await;
+        assert!(matches!(out, PushOutcome::Sent { .. }), "{out:?}");
+        a2.assert_async().await;
+        assert_eq!(t.journal.len(), 0);
+    }
+
+    /// T-2b variant: the second remote append lands BEFORE the compensating
+    /// push, which therefore 409s itself. The shadow has not moved, so the
+    /// round-1 server tail lies in round 2's shared run and is kept once.
+    #[tokio::test]
+    async fn wp1_t2b_second_round_before_the_compensating_push_is_accepted() {
+        let base = "# rec\n- base\n";
+        let head1 = "# rec\n- base\n- r1\n";
+        let head2 = "# rec\n- base\n- r1\n- r2\n";
+        let mut t = Wp1::new(
+            MaterializerMode::Live,
+            true,
+            "# rec\n- base\n- local 1\n",
+            base,
+        )
+        .await;
+        let _c1 = t
+            .conflict_on(base, head1, 1001, |f| append_to(f, "- local 2\n"))
+            .await;
+        assert_eq!(
+            t.drain_one().await,
+            PushOutcome::Resolved(ResolvedArm::AppendArmB)
+        );
+        let _c2 = t
+            .conflict_on(head1, head2, 1002, |f| append_to(f, "- local 3\n"))
+            .await;
+        assert_eq!(
+            t.drain_one().await,
+            PushOutcome::Resolved(ResolvedArm::AppendArmB)
+        );
+        assert_eq!(
+            t.live(),
+            "# rec\n- base\n- r1\n- r2\n- local 1\n- local 2\n- local 3\n"
+        );
+        assert!(t.forks().is_empty(), "{:?}", t.forks());
+        t.assert_compensating_push_over(head2);
+    }
+
+    /// T-3: a non-append change during the upload keeps the copy, and the copy
+    /// holds exactly the pushed bytes. The third row is the overlay rule: the
+    /// materializer answers `IdenticalToLocal`, yet a minted copy is a conflict.
+    #[tokio::test]
+    async fn wp1_t3_non_append_edit_during_upload_keeps_the_pushed_bytes() {
+        let pushed = "line A\nline B\nline C\n";
+        let head = "line A\nline B\n";
+        for (what, rewritten) in [
+            ("rewritten", "something else entirely\n"),
+            ("one byte changed", "line A\nline b\nline C\nline D\n"),
+            ("rewritten to the head, a truncation", head),
+        ] {
+            let mut t = Wp1::new(MaterializerMode::Live, true, pushed, "line A\n").await;
+            let _m = t
+                .conflict_on("line A\n", head, 1001, move |f| {
+                    std::fs::write(f, rewritten).unwrap()
+                })
+                .await;
+            let out = t.drain_one().await;
+            assert!(is_unrecoverable(&out), "{what}: {out:?}");
+            let r = t.last_resolution();
+            assert_eq!(r.pre_stash_suppressed, None, "{what}");
+            let copy = r.pre_stash.expect(what);
+            assert!(t.forks().contains(&copy), "{what}: {copy:?}");
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), pushed, "{what}");
+            if rewritten == head {
+                assert_eq!(
+                    r.outcome,
+                    Some(crate::materializer::MaterializeOutcome::Skipped(
+                        crate::materializer::SkipReason::IdenticalToLocal
+                    ))
+                );
+                assert_eq!(t.forks().len(), 1);
+            }
+        }
+    }
+
+    /// T-4 extension: the C1 predicate on its boundary. Only an exact raw byte
+    /// prefix is suppressed; every other shape keeps the copy.
+    #[tokio::test]
+    async fn wp1_t4_only_an_exact_byte_prefix_suppresses_the_copy() {
+        let t = Wp1::new(MaterializerMode::Live, true, "", "").await;
+        let decide = |on_disk: Option<&str>, pushed: &str| {
+            match on_disk {
+                Some(b) => std::fs::write(&t.file, b).unwrap(),
+                None => std::fs::remove_file(&t.file).unwrap(),
+            }
+            t.fx.client.pre_stash_decision(WP1_REL, pushed.as_bytes())
+        };
+        for (on_disk, pushed) in [
+            ("a\nb\nc\n", "a\nb\n"),
+            // A mid-line snapshot is preserved literally too.
+            ("a\nbcd\n", "a\nb"),
+        ] {
+            assert_eq!(
+                decide(Some(on_disk), pushed),
+                PreStashDecision::PrefixOfCanonical {
+                    on_disk_len: on_disk.len()
+                },
+                "{on_disk:?} {pushed:?}"
+            );
+        }
+        for (on_disk, pushed) in [
+            // One byte differs.
+            ("a\nX\nc\n", "a\nb\n"),
+            // The file is a prefix of the push: truncated since the drain.
+            ("a\n", "a\nb\n"),
+            ("", "a\n"),
+            // Present, but not at the front.
+            ("z\na\nb\n", "a\nb\n"),
+            // Line endings and trailing newlines are bytes like any other.
+            ("a\r\nb\r\nc\r\n", "a\nb\n"),
+            ("a\nbc\n", "a\nb\n"),
+        ] {
+            assert_eq!(
+                decide(Some(on_disk), pushed),
+                PreStashDecision::Preserve,
+                "{on_disk:?} {pushed:?}"
+            );
+        }
+        assert_eq!(decide(Some("a\n"), "a\n"), PreStashDecision::NotNeeded);
+        assert_eq!(decide(Some("a\n"), ""), PreStashDecision::NotNeeded);
+        assert_eq!(decide(None, "a\n"), PreStashDecision::Preserve);
+    }
+
+    /// C1 on the production path (TKT-406f6cb3 R2 wired): a recorder prefix
+    /// mints nothing in the quarantine either, and a non-prefix still does.
+    #[tokio::test]
+    async fn wp1_c1_recorder_prefix_mints_no_quarantine_blob() {
+        let rel = "02_Projects/Nexus/active-work.md";
+        for (on_disk, minted) in [("- a\n- b\n- c\n", false), ("- a\n- X\n- c\n", true)] {
+            let q = TempDir::new().unwrap();
+            let (_jdir, journal) = make_journal_with(vec![]);
+            let mut fx = make_append_client_with(
+                "http://127.0.0.1:1",
+                journal,
+                MaterializerMode::Live,
+                true,
+            );
+            fx.client = fx.client.with_stash_quarantine(q.path().to_path_buf());
+            let file = fx.vault.path().join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, on_disk).unwrap();
+
+            let pushed = b"- a\n- b\n";
+            let r = fx
+                .client
+                .pre_stash_on_conflict(rel, pushed, &sha256_hex(pushed));
+            assert_eq!(r.pre_stash_suppressed.is_some(), !minted);
+            assert!(!r.pre_stash_failed);
+            assert_eq!(q.path().join("manifest.jsonl").exists(), minted);
+            match r.pre_stash {
+                Some(copy) => {
+                    assert!(minted && copy.starts_with(q.path()), "{copy:?}");
+                    assert_eq!(std::fs::read(copy).unwrap(), pushed);
+                }
+                None => assert!(!minted),
+            }
+            assert!(conflict_forks_under(fx.vault.path()).is_empty());
+        }
+    }
+
+    /// T-5(a), lost ack: the server already holds the pushed bytes. Also the
+    /// T-10a half that pins C2 to the MODE: the switch does not change it, a
+    /// non-Live mode does.
+    #[tokio::test]
+    async fn wp1_t5a_t10a_lost_ack_is_already_on_server_in_live_mode_only() {
+        let body = "line A\nline B\n";
+        for (mode, arms, resolved) in [
+            (MaterializerMode::Live, true, true),
+            (MaterializerMode::Live, false, true),
+            (MaterializerMode::Shadow, true, false),
+        ] {
+            let mut t = Wp1::new(mode, arms, body, "line A\n").await;
+            let _m = t.conflict_on("line A\n", body, 1001, |_| {}).await;
+            let out = t.drain_one().await;
+            if resolved {
+                assert_eq!(
+                    out,
+                    PushOutcome::Skipped(SkipReason::AlreadyOnServer),
+                    "{mode:?} {arms}"
+                );
+            } else {
+                assert!(is_unrecoverable(&out), "{mode:?} {arms}: {out:?}");
+            }
+            assert!(t.forks().is_empty(), "{mode:?} {arms}");
+            assert_eq!(t.live(), body);
+            assert_eq!(t.journal.len(), 0, "acked");
+        }
+    }
+
+    /// T-5(b), PullClean: local is exactly the last-synced version, the pushed
+    /// snapshot is a prefix of it, and only the server moved.
+    #[tokio::test]
+    async fn wp1_t5b_pull_clean_converges_without_a_copy() {
+        let synced = "line A\nline B\n";
+        let head = "line A, edited on the server\nline B\n";
+        let mut t = Wp1::new(MaterializerMode::Live, true, "line A\n", synced).await;
+        let _m = t
+            .conflict_on(synced, head, 1001, |f| append_to(f, "line B\n"))
+            .await;
+        assert_eq!(
+            t.drain_one().await,
+            PushOutcome::Skipped(SkipReason::ConvergedToServer)
+        );
+        assert!(t.forks().is_empty(), "{:?}", t.forks());
+        assert_eq!(t.live(), head);
+        assert_eq!(
+            t.last_resolution().pre_stash_suppressed,
+            suppressed("line A\n")
+        );
+        assert_eq!(t.journal.len(), 0, "acked, nothing to push");
+    }
+
+    /// T-10a, C1 half: with the switch off, or outside Live mode, the T-1 shape
+    /// mints its copy exactly as before.
+    #[tokio::test]
+    async fn wp1_t10a_switch_off_or_not_live_keeps_the_copy() {
+        let pushed = "line A\nline B\nline C\n";
+        for (mode, arms) in [
+            (MaterializerMode::Live, false),
+            (MaterializerMode::Shadow, true),
+        ] {
+            let mut t = Wp1::new(mode, arms, pushed, "line A\n").await;
+            let _m = t
+                .conflict_on("line A\n", "line A\nline B\n", 1001, |f| {
+                    append_to(f, "line D\n")
+                })
+                .await;
+            let out = t.drain_one().await;
+            assert!(is_unrecoverable(&out), "{mode:?} {arms}: {out:?}");
+            let r = t.last_resolution();
+            assert_eq!(r.pre_stash_suppressed, None, "{mode:?} {arms}");
+            let copy = r.pre_stash.expect("the copy is minted");
+            assert!(t.forks().contains(&copy));
+            assert_eq!(std::fs::read_to_string(copy).unwrap(), pushed);
+        }
+    }
+
+    /// T-10a: with no materializer wired, or with one rooted at another
+    /// directory (a secondary sync root), C1 is plain inequality.
+    #[tokio::test]
+    async fn wp1_t10a_without_this_roots_materializer_a_prefix_is_still_copied() {
+        let vault = TempDir::new().unwrap();
+        let file = vault.path().join(WP1_REL);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "a\nb\n").unwrap();
+        let (_jdir, journal) = make_journal_with(vec![]);
+        let client =
+            make_client_with_root("http://127.0.0.1:1", journal, vault.path().to_path_buf()).await;
+        assert_eq!(
+            client.pre_stash_decision(WP1_REL, b"a\n"),
+            PreStashDecision::Preserve
+        );
+        assert_eq!(
+            client.pre_stash_decision(WP1_REL, b"a\nb\n"),
+            PreStashDecision::NotNeeded
+        );
+
+        let materializer_at = |root: PathBuf| {
+            Materializer::new(
+                root,
+                None,
+                MaterializerMode::Live,
+                vault.path().join("ws"),
+                "sub-test".into(),
+                MaterializerConfig::default(),
+            )
+        };
+        let other = TempDir::new().unwrap();
+        let client = client.with_materializer(materializer_at(other.path().to_path_buf()));
+        assert_eq!(
+            client.pre_stash_decision(WP1_REL, b"a\n"),
+            PreStashDecision::Preserve
+        );
+        // Control: the same client with this root's materializer suppresses.
+        let client = client.with_materializer(materializer_at(vault.path().to_path_buf()));
+        assert_eq!(
+            client.pre_stash_decision(WP1_REL, b"a\n"),
+            PreStashDecision::PrefixOfCanonical { on_disk_len: 4 }
+        );
+    }
+
+    /// C2: every row of the spec 4.2 table, the overlay rule and the mode gate.
+    #[test]
+    fn wp1_c2_accounting_table() {
+        use crate::materializer::{MaterializeOutcome as M, SkipReason as S};
+        let p = || PathBuf::from("n.md");
+        let failed = PushOutcome::Failed(FailureReason::ConflictUnrecoverable {
+            expected_hash: Some("h".into()),
+        });
+        let converged = PushOutcome::Skipped(SkipReason::ConvergedToServer);
+        let on_server = PushOutcome::Skipped(SkipReason::AlreadyOnServer);
+        let resolved = PushOutcome::Resolved;
+        let rows: Vec<(Option<M>, PushOutcome)> = vec![
+            (Some(M::Wrote { path: p() }), converged.clone()),
+            (Some(M::AlignedToCanonical { path: p() }), converged),
+            (Some(M::Skipped(S::IdenticalToLocal)), on_server),
+            (
+                Some(M::Skipped(S::AppendPreservedPushUp {
+                    enqueued_push: true,
+                })),
+                resolved(ResolvedArm::AppendArmA),
+            ),
+            (
+                Some(M::Merged {
+                    path: p(),
+                    enqueued_push: true,
+                }),
+                resolved(ResolvedArm::AppendArmB),
+            ),
+            (
+                Some(M::Skipped(S::GuardPreserveLocalPushUp {
+                    enqueued_push: true,
+                })),
+                resolved(ResolvedArm::AntiStripArm1),
+            ),
+            (
+                Some(M::Skipped(S::AppendPreservedPushUp {
+                    enqueued_push: false,
+                })),
+                failed.clone(),
+            ),
+            (
+                Some(M::Merged {
+                    path: p(),
+                    enqueued_push: false,
+                }),
+                failed.clone(),
+            ),
+            (
+                Some(M::Skipped(S::GuardPreserveLocalPushUp {
+                    enqueued_push: false,
+                })),
+                failed.clone(),
+            ),
+            (
+                Some(M::Stashed {
+                    stash_path: p(),
+                    shrink_guard: false,
+                }),
+                failed.clone(),
+            ),
+            (
+                Some(M::Stashed {
+                    stash_path: p(),
+                    shrink_guard: true,
+                }),
+                failed.clone(),
+            ),
+            (
+                Some(M::IntegrityFailed {
+                    path: p(),
+                    expected_sha: "e".into(),
+                    actual_sha: "a".into(),
+                }),
+                failed.clone(),
+            ),
+            (Some(M::Skipped(S::LocalEditPreserved)), failed.clone()),
+            (
+                Some(M::Skipped(S::ConflictStormBreakerOpen)),
+                failed.clone(),
+            ),
+            (Some(M::Skipped(S::ShadowScopeSuspect)), failed.clone()),
+            (Some(M::Skipped(S::DisabledMode)), failed.clone()),
+            (
+                Some(M::Skipped(S::SubstrateRefused { rule: "r" })),
+                failed.clone(),
+            ),
+            (Some(M::Skipped(S::ChunkPseudoPath)), failed.clone()),
+            (None, failed.clone()),
+        ];
+        for (outcome, want) in rows {
+            let r = ConflictResolution {
+                outcome,
+                ..Default::default()
+            };
+            let account = |live, r: &ConflictResolution| {
+                conflict_push_outcome(live, r, Some("h".to_string()))
+            };
+            assert_eq!(account(true, &r), want, "{r:?}");
+            assert_eq!(account(false, &r), failed, "not Live: {r:?}");
+            let minted = ConflictResolution {
+                pre_stash: Some(p()),
+                ..r.clone()
+            };
+            assert_eq!(account(true, &minted), failed, "copy minted: {r:?}");
+            let lost = ConflictResolution {
+                pre_stash_failed: true,
+                ..r.clone()
+            };
+            assert_eq!(account(true, &lost), failed, "copy not written: {r:?}");
+        }
     }
 
     // ---------- R2 (TKT-406f6cb3): content-identity gate + recorder quarantine ----------

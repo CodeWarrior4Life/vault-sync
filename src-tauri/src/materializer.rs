@@ -331,7 +331,10 @@ pub struct MaterializerConfig {
     /// at daemon start (`VAULT_SYNC_APPEND_ARMS=off|0|false|disabled`, see
     /// [`append_arms_enabled_from_env_value`]) so a deploy window can roll the
     /// behaviour back to the pre-fix always-stash floor WITHOUT a binary swap.
-    /// When off, `Decision::Conflict` behaves exactly as before the fix.
+    /// When off, `Decision::Conflict` behaves exactly as before the fix, and
+    /// the push leg stashes every 409 whose bytes differ from the file on disk
+    /// (TKT-8aeb9ef1 C1). The switch restores WRITE behaviour only: in Live
+    /// mode the push leg keeps the C2 outcome names.
     pub append_arms_enabled: bool,
     /// R2(a) (TKT-406f6cb3): out-of-vault quarantine for conflict stashes of
     /// append-only flight recorders (`active-work.md`, `active-work.<host>.md`,
@@ -878,6 +881,19 @@ impl Materializer {
             // Disabled: target unused, but provide a sensible placeholder.
             MaterializerMode::Disabled => self.shadow_root().join(rel),
         }
+    }
+
+    /// TKT-8aeb9ef1: true iff writes land in the live vault. The mode alone,
+    /// independent of the append-arms switch.
+    pub fn is_live(&self) -> bool {
+        matches!(self.mode, MaterializerMode::Live)
+    }
+
+    /// TKT-8aeb9ef1: true iff the append-aware arms run (Live mode AND the
+    /// `VAULT_SYNC_APPEND_ARMS` switch on). `write_with_change_seq` and the push
+    /// leg's pre-stash predicate share this one gate.
+    pub fn append_arms_active(&self) -> bool {
+        self.is_live() && self.config.append_arms_enabled
     }
 
     /// Convenience: live-vault path for a relative file (used by callers
@@ -1444,9 +1460,7 @@ impl Materializer {
                             "materializer APPEND ARMS DISABLED (VAULT_SYNC_APPEND_ARMS kill-switch, TKT-ddff1877): resolving this conflict with the pre-fix always-stash floor"
                         );
                     }
-                    if matches!(self.mode, MaterializerMode::Live)
-                        && self.config.append_arms_enabled
-                    {
+                    if self.append_arms_active() {
                         use crate::append_merge::{resolve, AppendResolution};
                         match resolve(&local_bytes, content_bytes, shadow.as_deref()) {
                             AppendResolution::LocalSupersedesServer => {
@@ -6009,6 +6023,33 @@ mod tests {
         );
         assert!(journal.drain(10).unwrap().is_empty());
         drop((vaults, ws));
+    }
+
+    /// TKT-8aeb9ef1: the gate the push leg reads needs Live mode AND the switch;
+    /// `is_live` is the mode alone.
+    #[test]
+    fn append_arms_active_needs_live_mode_and_the_switch() {
+        let root = TempDir::new().unwrap();
+        for (mode, enabled, live, active) in [
+            (MaterializerMode::Live, true, true, true),
+            (MaterializerMode::Live, false, true, false),
+            (MaterializerMode::Shadow, true, false, false),
+            (MaterializerMode::Disabled, true, false, false),
+        ] {
+            let m = Materializer::new(
+                root.path().join("vault"),
+                None,
+                mode,
+                root.path().join("ws"),
+                "sub-test".into(),
+                MaterializerConfig {
+                    append_arms_enabled: enabled,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(m.is_live(), live, "{mode:?} {enabled}");
+            assert_eq!(m.append_arms_active(), active, "{mode:?} {enabled}");
+        }
     }
 
     /// RUNTIME KILL-SWITCH (arranger ruling 2026-09-06 00:06): with
