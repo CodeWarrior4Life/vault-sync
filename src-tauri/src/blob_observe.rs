@@ -404,7 +404,7 @@ fn walk_root(
             return Err(PassEnd::Cancelled);
         }
         seen += 1;
-        if seen % WALK_BATCH == 0 {
+        if seen.is_multiple_of(WALK_BATCH) {
             std::thread::sleep(input.pace);
         }
         let entry = match entry {
@@ -623,7 +623,8 @@ fn hash_all(
         if rows.is_empty() {
             return Ok(());
         }
-        append_cache(&input.sd, &cache_lines(rows.iter()))
+        // Either Commit will do: a cache row lost to a power cut costs one hash.
+        let _ = append_cache(&input.sd, &cache_lines(rows.iter()))
             .map_err(|e| PassEnd::Failed(format!("hash cache: {e}")))?;
         rows.clear();
         Ok(())
@@ -1645,7 +1646,7 @@ mod tests {
         put(d.vault.path(), "a.png", b"a");
         let i = input(&d.sd, d.vault.path());
         pass(&i).unwrap();
-        append_cache(&d.sd, r#"{"root":"/x","pa"#).unwrap();
+        let _ = append_cache(&d.sd, r#"{"root":"/x","pa"#).unwrap();
         put(d.vault.path(), "b.png", b"b");
         let cancel = AtomicBool::new(false);
         let m = run_pass(&i, &cancel).unwrap();
@@ -1799,7 +1800,7 @@ mod tests {
     async fn a04_9_4_state_off_or_a_bad_answer_asks_for_no_filter() {
         let mut r = Rig::new().await;
         for body_state in ["off", "everything"] {
-            r.srv.reset_async().await;
+            r.srv.reset();
             let filter = r
                 .srv
                 .mock("GET", mockito::Matcher::Regex("effective-filter".into()))
@@ -1920,7 +1921,7 @@ mod tests {
         assert!(o.running.is_some());
 
         // A server that never settles: not valid, not a page.
-        r.srv.reset_async().await;
+        r.srv.reset();
         let _a = r.rollout(2, 1, "observe").await;
         let _b = r.metadata(2).await;
         let _c = r.resolved(2).create_async().await;

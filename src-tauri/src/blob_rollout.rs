@@ -584,7 +584,7 @@ mod tests {
     fn a04_9_4_a_corrupt_record_adopts_nothing_by_itself() {
         let d = TempDir::new().unwrap();
         let sd = StateDir::for_test(d.path());
-        sd.replace_atomic(StateFile::BlobRollout, b"{torn").unwrap();
+        let _ = sd.replace_atomic(StateFile::BlobRollout, b"{torn").unwrap();
         let mut g = EpochGate::load(&sd);
         assert_eq!(
             g.observe(5),
@@ -619,7 +619,8 @@ mod tests {
         assert_eq!(read_accept_request(&sd), Some(41));
         clear_accept_request(&sd);
         assert_eq!(read_accept_request(&sd), None);
-        sd.replace_atomic(StateFile::BlobAcceptEpoch, b"-3")
+        let _ = sd
+            .replace_atomic(StateFile::BlobAcceptEpoch, b"-3")
             .unwrap();
         assert_eq!(read_accept_request(&sd), None);
     }
