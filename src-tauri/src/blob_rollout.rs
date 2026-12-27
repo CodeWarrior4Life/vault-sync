@@ -131,19 +131,20 @@ pub struct RolloutView {
 }
 
 impl RolloutView {
-    /// The state of `role` for `path`: the MINIMUM over every matching row,
-    /// `off` when none matches. The wire does not say whether an entry is the
-    /// vault default or a scoped row, so A02-2.2's "the default applies only
-    /// when no scoped row matches" cannot be applied; the minimum can only be
-    /// more restrictive than that rule, never less.
+    /// The state of `role` for `path`: the entry with the LONGEST `path_root`
+    /// that contains it, `off` when none does. Each entry is the server's own
+    /// A02-2.2 answer AT that root (the minimum over the scoped rows there, or
+    /// the default), and the rows that match a path are exactly those that match
+    /// the longest listed root, so no row is overridden here (A02-2.3). Taking
+    /// the minimum over the entries would hold a canary folder at the `observe`
+    /// default (A02-2.6). Two entries for one root: the lower state.
     pub fn resolve(&self, role: Role, path: &str) -> RolloutState {
         self.rows
             .iter()
             // `path_root` ends in `/`, so a prefix match is a component match.
             .filter(|r| r.role == role && path.starts_with(r.path_root.as_str()))
-            .map(|r| r.state)
-            .min()
-            .unwrap_or(RolloutState::Off)
+            .max_by_key(|r| (r.path_root.len(), std::cmp::Reverse(r.state)))
+            .map_or(RolloutState::Off, |r| r.state)
     }
 
     /// The highest state any row gives `role`: is there anything to do at all?
@@ -503,9 +504,9 @@ mod tests {
         }
     }
 
-    /// A02-2.1 component boundary, and the minimum over matching rows.
+    /// A02-2.1 component boundary; the longest listed root decides.
     #[test]
-    fn a02_2_1_rows_match_on_a_component_boundary_and_the_minimum_wins() {
+    fn a02_2_1_rows_match_on_a_component_boundary_and_the_longest_root_decides() {
         let v = parse(&body(
             "5",
             r#"[{"role":"publisher","path_root":"","state":"canary"},{"role":"publisher","path_root":"a/b/","state":"off"}]"#,
@@ -516,6 +517,19 @@ mod tests {
         assert_eq!(v.highest(Role::Publisher), Canary);
         let none = parse(&body("5", "[]")).unwrap();
         assert_eq!(none.resolve(Role::Publisher, "a.png"), Off);
+    }
+
+    /// A02-2.6: the defaults stay `observe` and only the canary folder is open.
+    #[test]
+    fn a02_2_6_a_canary_folder_is_open_under_an_observe_default() {
+        let v = parse(&body(
+            "5",
+            r#"[{"role":"publisher","path_root":"","state":"observe"},{"role":"publisher","path_root":"_synctest/nonmd/","state":"canary"}]"#,
+        ))
+        .unwrap();
+        assert_eq!(v.resolve(Role::Publisher, "_synctest/nonmd/x.png"), Canary);
+        assert_eq!(v.resolve(Role::Publisher, "_synctest/y.png"), Observe);
+        assert_eq!(v.resolve(Role::Recipient, "_synctest/nonmd/x.png"), Off);
     }
 
     // ---- A04-9.4: the epoch gate --------------------------------------------
