@@ -7,7 +7,7 @@ mkdir S A B
 mk S/docs/have.pdf server; mk S/Pics/x.png x
 mk A/docs/have.pdf localdiff; mk A/docs/new.pdf new1; mk A/deep/er/é.pdf accent; mk A/pics/y.png y; mk A/hold/p.pdf secret; mk A/gone.pdf bye
 mk A/care/Zoë/scan.pdf s; mk A/differ.bin 1; mk B/differ.bin 22; mk A/Case/a.bin a; mk B/case/b.bin b; mk B/onlyb.bin bb; mk A/big.bin "$(head -c 3000 /dev/zero | tr '\0' z)"; mk B/docs/new.pdf new1
-mk A/.trash/gone.pdf bye; ln -s /etc/passwd A/link.pdf; mk A/$'nl\nname.bin' n
+mk A/.trash/gone.pdf bye; ln -s /etc/passwd A/link.pdf; truncate -s 600M A/huge.iso; mk A/$'nl\nname.bin' n
 mk A/Lab_Results-7/x.pdf l; mk A/docs/Care-Plan.pdf c; mk A/keyfile.txt k
 for h in S A B; do python3 -I "$OD" list $h > $h.bin 2>/dev/null; done
 mkdir d; (cd d; python3 -I "$OD" diff 0 ../S.bin A=../A.bin B=../B.bin >/dev/null)
@@ -17,6 +17,7 @@ has(){ tr '\0' '\n' < "$1" 2>/dev/null | cut -f4 | grep -qxF "$2"; }
 ok "held: hold list" 'has out/held.hold_list.list hold/p.pdf'; ok "held: trash" 'has out/held.in_a_trash.list gone.pdf'
 ok "held: by hash" 'has out/held.hold_list.list care/Zoë/scan.pdf && ! has out/send.A.list care/Zoë/scan.pdf && grep -q "hashes_met=1" pick.txt'
 ok "held: pattern in folder and file name" 'has out/held.hold_pattern.list Lab_Results-7/x.pdf && has out/held.hold_pattern.list docs/Care-Plan.pdf && grep -q "patterns_met=2" pick.txt'
+ok "held: over 512 MB" 'has out/held.over_512MB.list huge.iso && ! has out/send.A.list huge.iso'
 ok "held: scan" 'has out/held.credential_scan.list keyfile.txt'
 echo 'a*/b' > h2; ok "bare pattern refused" '! python3 -I "$UP" pick out2 h2 tr.bin A=d/A.missing_new_plain.list 2>/dev/null'
 ok "held: hosts differ" 'has out/held.hosts_differ_in_size.list differ.bin'; ok "held: two spellings" 'has out/held.two_spellings.list Case/a.bin && has out/held.two_spellings.list case/b.bin'

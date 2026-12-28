@@ -79,6 +79,7 @@ def pick(out, holdf, trashf, hosts):
         elif by_glob(q): why = "hold_pattern"
         elif q in files: why = "credential_scan"
         elif q in tpath or (q.rsplit("/", 1)[-1], s) in tname: why = "in_a_trash"
+        elif max(r[1] for r in rows) > G // 2: why = "over_512MB"
         elif len({nfc(r[4]) for r in rows}) > 1: why = "two_spellings"
         elif len({r[1] for r in rows}) > 1: why = "hosts_differ_in_size"
         else: send[h].append(rows[0]); continue
