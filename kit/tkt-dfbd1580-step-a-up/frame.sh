@@ -5,7 +5,7 @@
 # File names never reach the screen: they stay in LIST and in the receipt on the server (0600).
 set -u -o pipefail; umask 077
 cd "$(dirname "$0")" || exit 9
-W=6141b7d92eec3467b101984a0472d050457c8988cfad6b01f68b1ed16af5e82d
+W=7a77105043a2d9c00179b3bda042828ab6d022716b8bba24c38e5d876908fa7e
 no(){ echo "== FRAME $1, nothing run"; exit 9; }
 [ $# = 7 ] || no "WRONG ARGUMENTS"
 SRC=$1 MODE=$2 RUN=$3 FLOOR=$4 MAX=$5 LIST=$6 SUM=$7

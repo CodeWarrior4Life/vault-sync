@@ -2,7 +2,8 @@
 """TKT-dfbd1580 step A: copy files the server lacks UP to it. Standard library only.
 Never overwrites, never deletes a vault file, never follows a symlink.
 
-  up.py pick OUTDIR HOLDFILE TRASHLIST HOST=MISSINGLIST...   (arranging host)
+  up.py pick OUTDIR HOLDFILE TRASHLIST CARENOTE CARESUM CAREPRIVATE HOST=MISSINGLIST...   (arranging host)
+      CARE*: the care seat's patient list, read by care.py; not readable = nothing is picked
       one send list per host; everything held goes to OUTDIR/held.REASON.list
   up.py trash ROOT                    (each host) names in the trash folders, to stdout
   up.py send ROOT < sendlist          (source host) framed stream to stdout
@@ -44,7 +45,9 @@ def clean(p):
 def newfile(path):
     return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
 
-def pick(out, holdf, trashf, hosts):
+def pick(out, holdf, trashf, care, hosts):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from care import Care
+    deny = Care(*care)
     os.mkdir(out, 0o700)
     lines = [l.strip().strip("/") for l in open(holdf, encoding="utf-8") if l.strip() and not l.startswith("#")]
     same = lambda x: re.sub("[ _-]", " ", fold(x))
@@ -75,6 +78,7 @@ def pick(out, holdf, trashf, hosts):
     for q, rows in seen.items():
         h, s, m, c, p = rows[0]
         if not clean(p): why = "bad_path"
+        elif any(deny(r[4]) for r in rows): why = next(filter(None, (deny(r[4]) for r in rows)))
         elif any(q == x or q.startswith(x + "/") for x in hold) or any(by_hash(r[4]) for r in rows): why = "hold_list"
         elif by_glob(q): why = "hold_pattern"
         elif q in files: why = "credential_scan"
@@ -261,7 +265,7 @@ def recv(root, staging, receipt, floor, cap, mode, url):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if a[:1] == ["pick"] and len(a) >= 5 and all("=" in x for x in a[4:]): sys.exit(pick(a[1], a[2], a[3], [x.split("=", 1) for x in a[4:]]))
+    if a[:1] == ["pick"] and len(a) >= 8 and all("=" in x for x in a[7:]): sys.exit(pick(a[1], a[2], a[3], a[4:7], [x.split("=", 1) for x in a[7:]]))
     if a[:1] == ["trash"] and len(a) == 2: sys.exit(trash(a[1]))
     if a[:1] == ["send"] and len(a) == 2: sys.exit(send(a[1]))
     if a[:1] == ["recv"] and len(a) == 8 and a[6] in ("dry", "write"): sys.exit(recv(a[1], a[2], a[3], float(a[4]), float(a[5]), a[6], a[7]))
