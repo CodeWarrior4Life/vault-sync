@@ -263,6 +263,11 @@ server-side merge.** `base_hash == "" AND row exists` → 409; `base_hash != cur
 **[I33] On 409 the daemon maps to `ConflictUnrecoverable{expected_hash}`, ACKS the
 journal entry (no blind retry loop), and recovery is refetch→merge/stash→replay.**
 A 409 MUST never be nacked into an infinite retry.
+Since TKT-8aeb9ef1 WP-1, for the root the live materializer writes, the 409 is named by its
+outcome: `Skipped(ConvergedToServer)`, `Skipped(AlreadyOnServer)` or `Resolved(arm)` when the
+head was taken in or a compensating push was queued; `ConflictUnrecoverable` for everything
+else, always when a pre-stash copy was made, and for every other root and mode. No pre-stash
+copy is made when the on-disk bytes still begin with the pushed bytes and the append arms are on.
 — *daemon `push_client.rs:397-402, 240-256`*
 
 **[I34] The daemon MUST NOT push content identical to the server's:** drain-time
@@ -357,7 +362,7 @@ guarantee (tauri_plugin_single_instance). — *daemon `push_journal.rs:14-25,
 141-149, 440-489`*
 
 **[I47] Ack/nack discipline:** ACK (remove) on all terminal outcomes — Accepted,
-Merged, ConflictMarkers, Skipped, Unauthorized, Forbidden, ConflictUnrecoverable.
+Merged, ConflictMarkers, Skipped, Resolved, Unauthorized, Forbidden, ConflictUnrecoverable.
 NACK (retain for next drain) ONLY on NetworkExhausted. Nothing else may loop.
 — *daemon `push_client.rs:240-256`*
 
