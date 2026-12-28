@@ -174,6 +174,8 @@ def recv(root, staging, receipt, floor, cap, mode):
     dmode = stat.S_IMODE(top.st_mode); own = (top.st_uid, top.st_gid); fmode = dmode & 0o666
     def free(): v = os.fstatvfs(rfd); return v.f_bavail * v.f_frsize
     err(f"recv mode={mode} uid={os.getuid()} root_owner={own[0]}:{own[1]} root_mode={dmode:o} free_GiB={free()/G:.1f}")
+    park = os.path.dirname(os.path.abspath(staging)); ps = os.stat(park)
+    err(f"staging_parent same_disk={ps.st_dev == top.st_dev} may_write={os.access(park, os.W_OK | os.X_OK)} staging_free={not os.path.lexists(staging)} receipt_free={not os.path.lexists(receipt)} receipt_dir_ok={os.access(os.path.dirname(os.path.abspath(receipt)), os.W_OK | os.X_OK)} right_user={os.getuid() in (0, own[0])}")
     log = newfile(receipt) if write else None
     if write:
         os.mkdir(staging, 0o700); sfd = os.open(staging, DIRF)
