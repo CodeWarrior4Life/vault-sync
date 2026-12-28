@@ -6,14 +6,19 @@ Never overwrites, never deletes a vault file, never follows a symlink.
       one send list per host; everything held goes to OUTDIR/held.REASON.list
   up.py trash ROOT                    (each host) names in the trash folders, to stdout
   up.py send ROOT < sendlist          (source host) framed stream to stdout
-  up.py recv ROOT STAGING RECEIPT FLOOR_GIB MAX_GIB dry|write < stream   (server)
+  up.py recv ROOT STAGING RECEIPT FLOOR_GIB MAX_GIB dry|write HEALTHURL < stream   (server)
+      stops by itself when HEALTHURL twice in a row does not answer 200 within 10 s;
+      asked before the first file and then every 20 s. "-" = no check (tests only)
 
 HOLDFILE: one relative folder or file per line; it and everything under it waits. A line
   "sha20:<20 hex>" names it by the first 20 signs of sha256 over the NFC path instead.
+  "glob:PATTERN" holds every file with a folder or file name on its path that fits, any
+  letter case; space, "_" and "-" count as the same sign.
+  "file:PATH" holds that one file (credential scan).
 Lists are the closed files made by one_disk.py: size, mtime, ctime, path, NUL-ended.
 Stream: b"F size mtime pathlen\\n" path data sha256(32)  ...  b"E count\\n"
 """
-import fnmatch, hashlib, os, stat, sys, unicodedata
+import fnmatch, hashlib, os, re, stat, sys, time, unicodedata, urllib.request
 from collections import Counter, defaultdict
 
 G = 2 ** 30
@@ -42,7 +47,15 @@ def newfile(path):
 def pick(out, holdf, trashf, hosts):
     os.mkdir(out, 0o700)
     lines = [l.strip().strip("/") for l in open(holdf, encoding="utf-8") if l.strip() and not l.startswith("#")]
-    hold = [fold(l) for l in lines if not l.startswith("sha20:")]; hh = {l[6:] for l in lines if l.startswith("sha20:")}
+    same = lambda x: re.sub("[ _-]", " ", fold(x))
+    hold = [fold(l) for l in lines if not l.startswith(("sha20:", "glob:", "file:"))]; hh = {l[6:] for l in lines if l.startswith("sha20:")}
+    globs = [same(l[5:]) for l in lines if l.startswith("glob:")]; files = {fold(l[5:]) for l in lines if l.startswith("file:")}; ghit = Counter()
+    if any(set(x) & set("*?[") for x in hold): raise SystemExit("END HOLD FILE HAS A PATTERN WITHOUT glob:")
+    def by_glob(p):
+        for x in p.split("/"):
+            for g in globs:
+                if fnmatch.fnmatchcase(same(x), g): ghit[g] += 1; return True
+        return False
     if any(len(x) != 20 or set(x) - set("0123456789abcdef") for x in hh): raise SystemExit("END HOLD FILE BAD HASH")
     hit = set()
     def by_hash(p):
@@ -63,6 +76,8 @@ def pick(out, holdf, trashf, hosts):
         h, s, m, c, p = rows[0]
         if not clean(p): why = "bad_path"
         elif any(q == x or q.startswith(x + "/") for x in hold) or any(by_hash(r[4]) for r in rows): why = "hold_list"
+        elif by_glob(q): why = "hold_pattern"
+        elif q in files: why = "credential_scan"
         elif q in tpath or (q.rsplit("/", 1)[-1], s) in tname: why = "in_a_trash"
         elif len({nfc(r[4]) for r in rows}) > 1: why = "two_spellings"
         elif len({r[1] for r in rows}) > 1: why = "hosts_differ_in_size"
@@ -86,7 +101,7 @@ def pick(out, holdf, trashf, hosts):
             with newfile(f"{out}/{tag}.{k}.list") as f:
                 for _, s, m, c, p in sorted(rows, key=lambda r: r[4]): f.write(b"%d\t%d\t%d\t%s\0" % (s, m, c, os.fsencode(p)))
             print(f"{tag} {k}: files={len(rows)} GiB={sum(r[1] for r in rows)/G:.3f} over512MB={sum(r[1] > G//2 for r in rows)}")
-    print(f"hold: names={len(hold)} hashes={len(hh)} hashes_met={len(hit)}")
+    print(f"hold: names={len(hold)} hashes={len(hh)} hashes_met={len(hit)} patterns={len(globs)} patterns_met={len(ghit)} files={len(files)}")
     print("END pick ok"); return 0
 
 def trash(root):
@@ -168,7 +183,12 @@ def clash(rootfd, parts, cache):
         return ""
     finally: os.close(fd)
 
-def recv(root, staging, receipt, floor, cap, mode):
+def healthy(url):
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r: return r.status == 200
+    except (OSError, ValueError): return False
+
+def recv(root, staging, receipt, floor, cap, mode, url):
     write = mode == "write"; f = sys.stdin.buffer; rfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     top = os.fstat(rfd); c = Counter(); by = Counter(); cache = {}; done = 0; rc = 0; why = "ok"; sfd = -1; tmp = None
     dmode = stat.S_IMODE(top.st_mode); own = (top.st_uid, top.st_gid); fmode = dmode & 0o666
@@ -176,6 +196,10 @@ def recv(root, staging, receipt, floor, cap, mode):
     err(f"recv mode={mode} uid={os.getuid()} root_owner={own[0]}:{own[1]} root_mode={dmode:o} free_GiB={free()/G:.1f}")
     park = os.path.dirname(os.path.abspath(staging)); ps = os.stat(park)
     err(f"staging_parent same_disk={ps.st_dev == top.st_dev} may_write={os.access(park, os.W_OK | os.X_OK)} staging_free={not os.path.lexists(staging)} receipt_free={not os.path.lexists(receipt)} receipt_dir_ok={os.access(os.path.dirname(os.path.abspath(receipt)), os.W_OK | os.X_OK)} right_user={os.getuid() in (0, own[0])}")
+    sick = 0; asked = time.monotonic()
+    if url != "-":
+        if not (healthy(url) or healthy(url)): err("END recv SERVICE NOT HEALTHY, nothing written"); return 7
+        err("staging_parent service_healthy=True")
     log = newfile(receipt) if write else None
     if write:
         os.mkdir(staging, 0o700); sfd = os.open(staging, DIRF)
@@ -184,6 +208,10 @@ def recv(root, staging, receipt, floor, cap, mode):
     n = 0
     try:
         while True:
+            if url != "-" and time.monotonic() - asked >= (0 if sick else 20):
+                sick = 0 if healthy(url) else sick + 1; asked = time.monotonic()
+                if sick == 1: time.sleep(5); continue
+                if sick > 1: rc, why = 7, "SERVICE NOT HEALTHY"; break
             l = f.readline(200)
             if l.startswith(b"E "):
                 if int(l[2:]) != n: rc, why = 3, "COUNT MISMATCH"
@@ -235,5 +263,5 @@ if __name__ == "__main__":
     if a[:1] == ["pick"] and len(a) >= 5 and all("=" in x for x in a[4:]): sys.exit(pick(a[1], a[2], a[3], [x.split("=", 1) for x in a[4:]]))
     if a[:1] == ["trash"] and len(a) == 2: sys.exit(trash(a[1]))
     if a[:1] == ["send"] and len(a) == 2: sys.exit(send(a[1]))
-    if a[:1] == ["recv"] and len(a) == 7 and a[6] in ("dry", "write"): sys.exit(recv(a[1], a[2], a[3], float(a[4]), float(a[5]), a[6]))
+    if a[:1] == ["recv"] and len(a) == 8 and a[6] in ("dry", "write"): sys.exit(recv(a[1], a[2], a[3], float(a[4]), float(a[5]), a[6], a[7]))
     print(__doc__, file=sys.stderr); sys.exit(64)

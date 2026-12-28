@@ -4,7 +4,7 @@ set -u; T=$1; OD=$2; K=$(cd "$(dirname "$0")" && pwd); f=0; cd "$T" || exit 9
 ok(){ if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; f=1; fi; }
 mkdir -p "A b/docs" srv/Mainframe home; echo hello > "A b/docs/new one.pdf"; head -c 5000000 /dev/urandom > "A b/big.bin"
 python3 -I "$OD" list "A b" 2>/dev/null > raw; tr '\0' '\n' < raw | grep -v '^END' | tr '\n' '\0' > l; S=$(sha256sum l | cut -c1-64)
-export HOME=$T/home UP_OUT=$T/o UP_TO="bash -c" UP_FROM="bash -c" UP_DEST=$T/srv UP_ROOT="$T/A b"
+export HOME=$T/home UP_OUT=$T/o UP_TO="bash -c" UP_FROM="bash -c" UP_DEST=$T/srv UP_ROOT="$T/A b" UP_HEALTH=-
 F="bash $K/frame.sh"
 ok "bad list sum" '! $F link dry r1 100 9 $T/l 00 >x && grep -q "nothing run" x'
 ok "low floor" '! $F link dry r1 99 9 $T/l $S >x && grep -q "FLOOR UNDER" x'
